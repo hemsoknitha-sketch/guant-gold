@@ -32,3 +32,5 @@ cryptography>=41.0.0
 # 5. Market Data Ingestion & Intermarket Correlations
 yfinance>=0.2.0
 
+
+tzdata
