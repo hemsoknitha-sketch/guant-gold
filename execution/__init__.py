@@ -1,0 +1,1 @@
+# Quant Gold Standalone Package

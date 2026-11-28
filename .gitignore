@@ -1,0 +1,15 @@
+.venv/
+.env
+*.key
+.master_key
+master.key
+secret.key
+logs/
+*.db
+*.db-wal
+*.db-shm
+*.db.gz
+hourly_bot_database_*
+daily_bot_database_*
+__pycache__/
+*.pyc
