@@ -1084,21 +1084,21 @@ class QuantGoldExecutionEngine:
         sell_force = float(nof_data.get("sell_force_pct", 50.0) or 50.0)
 
         if final_action == "HOLD":
-            if ex_state == "BULLS_EXHAUSTED_AT_TOP" and rsi_m15 >= 48.0:
+            if ex_state == "BULLS_EXHAUSTED_AT_TOP" and rsi_m15 >= 52.0 and weighted_score <= 18.0:
                 final_action = "SELL"
-                win_prob = max(win_prob, 85.0)
+                win_prob = max(win_prob, 85.0 if weighted_score <= 0 else 77.0)
                 reason = f"EXHAUSTED_TOP_SELL: Liquidity Sweep at Top (Sell Force {sell_force:.0f}%, Upper Wick {u_wick*100:.1f}%, Kalman {k_vel:+.4f})."
-            elif ex_state == "BEARS_EXHAUSTED_AT_BOTTOM" and rsi_m15 <= 52.0:
+            elif ex_state == "BEARS_EXHAUSTED_AT_BOTTOM" and rsi_m15 <= 48.0 and weighted_score >= -18.0:
                 final_action = "BUY"
-                win_prob = max(win_prob, 85.0)
+                win_prob = max(win_prob, 85.0 if weighted_score >= 0 else 77.0)
                 reason = f"EXHAUSTED_BOTTOM_BUY: Liquidity Sweep at Bottom (Buy Force {buy_force:.0f}%, Lower Wick {l_wick*100:.1f}%, Kalman {k_vel:+.4f})."
-            elif l_wick >= 0.45 and buy_force >= 60.0 and rsi_m15 <= 46.0 and k_vel >= -0.02:
+            elif l_wick >= 0.45 and buy_force >= 60.0 and rsi_m15 <= 46.0 and k_vel >= 0.0 and weighted_score >= -12.0:
                 final_action = "BUY"
-                win_prob = max(win_prob, 82.0)
+                win_prob = max(win_prob, 83.0 if weighted_score >= 5.0 else 76.0)
                 reason = f"LIQUIDITY_SWEEP_BOTTOM_BUY: Lower-Wick Absorption ({l_wick*100:.0f}% wick, Buy Force {buy_force:.0f}%)."
-            elif u_wick >= 0.45 and sell_force >= 60.0 and rsi_m15 >= 54.0 and k_vel <= 0.02:
+            elif u_wick >= 0.45 and sell_force >= 60.0 and rsi_m15 >= 54.0 and k_vel <= 0.0 and weighted_score <= 12.0:
                 final_action = "SELL"
-                win_prob = max(win_prob, 82.0)
+                win_prob = max(win_prob, 83.0 if weighted_score <= -5.0 else 76.0)
                 reason = f"LIQUIDITY_SWEEP_TOP_SELL: Upper-Wick Rejection ({u_wick*100:.0f}% wick, Sell Force {sell_force:.0f}%)."
             elif weighted_score >= 16.0 and bayes_p >= 70.0 and k_vel > 0.02 and rsi_m15 < 73.0:
                 final_action = "BUY"
@@ -1579,7 +1579,7 @@ class QuantGoldExecutionEngine:
                     if action != existing_dir:
                         # Opposing Signal -> Evaluate Trend Reversal Flip (Prompt & Decisive Edge)
                         if confidence >= 62.0 or abs(weighted_score) >= 25.0:
-                            is_reversal_flip = True
+                            _did_harvest_flip = True
                             logger.info(
                                 f"🔄 [TREND REVERSAL FLIP DETECTED] High-conviction {action} signal (Confidence: {confidence:.1f}%, Score: {weighted_score:+.1f}) "
                                 f"opposes current {existing_dir} position. Engaging Reversal Flip Protocol!"
