@@ -1579,7 +1579,7 @@ class QuantGoldExecutionEngine:
                     if action != existing_dir:
                         # Opposing Signal -> Evaluate Trend Reversal Flip (Prompt & Decisive Edge)
                         if confidence >= 62.0 or abs(weighted_score) >= 25.0:
-                            _did_harvest_flip = True
+                            is_reversal_flip = True
                             logger.info(
                                 f"🔄 [TREND REVERSAL FLIP DETECTED] High-conviction {action} signal (Confidence: {confidence:.1f}%, Score: {weighted_score:+.1f}) "
                                 f"opposes current {existing_dir} position. Engaging Reversal Flip Protocol!"
@@ -1799,6 +1799,7 @@ class QuantGoldExecutionEngine:
         min_separation = max(1.50, sl_dist * 0.35)
 
         async def _dispatch_single_user(user_dict: dict) -> int:
+            _u_is_reversal_flip = is_reversal_flip
             cid = user_dict.get("chat_id")
             if not cid:
                 return 0
@@ -1829,7 +1830,7 @@ class QuantGoldExecutionEngine:
                     u_eng = capital_engine.get_user_capital_engine(cid, is_demo=effective_is_demo)
 
                     # ── STEP A: TREND REVERSAL FLIP HARVEST ──
-                    if is_reversal_flip:
+                    if _u_is_reversal_flip:
                         user_open_trades = db.get_capital_auto_trades_for_user(cid) or []
                         for ot in user_open_trades:
                             if str(ot.get("epic", "")).upper() == "GOLD" and str(ot.get("status", "OPEN")).upper() == "OPEN":
@@ -1856,7 +1857,7 @@ class QuantGoldExecutionEngine:
                     ]
 
                     # Filter out opposing trades if Reversal Flip occurred
-                    if is_reversal_flip:
+                    if _u_is_reversal_flip:
                         open_gold_trades = [t for t in open_gold_trades if str(t.get("direction", "")).upper() == action]
 
                     if len(open_gold_trades) >= max_user_pos:
@@ -1895,7 +1896,7 @@ class QuantGoldExecutionEngine:
                                 bp_sz = float(p_sub.get("size") or 0.01)
                                 opp_net_upl += ((current_price - bp_lvl) if bp_dir == "BUY" else (bp_lvl - current_price)) * bp_sz
 
-                    if not is_reversal_flip and (len(opp_broker) > 0 or any(str(t.get("direction", "")).upper() != action for t in open_gold_trades)):
+                    if not _u_is_reversal_flip and (len(opp_broker) > 0 or any(str(t.get("direction", "")).upper() != action for t in open_gold_trades)):
                         if (opp_net_upl >= 0.80 and confidence >= 74.0) or (confidence >= 87.0):
                             for bp in opp_broker:
                                 p_sub = bp.get("position", bp)
@@ -1917,7 +1918,7 @@ class QuantGoldExecutionEngine:
                                             db.update_capital_auto_trade_close(str(d_id), exit_price=current_price, pnl=0.0)
                                         except Exception:
                                             pass
-                            is_reversal_flip = True
+                            _u_is_reversal_flip = True
                             open_gold_trades = [t for t in open_gold_trades if str(t.get("direction", "")).upper() == action]
                             broker_gold = [bp for bp in broker_gold if str(bp.get("position", bp).get("direction", "")).upper() == action]
                         else:
@@ -2013,7 +2014,7 @@ class QuantGoldExecutionEngine:
                         self._active_gold_stage = "ACTIVE"
 
                         tier_spec = get_gold_position_tier_spec(len(open_gold_trades))
-                        tranche_label = tier_spec["label"] if is_pyramid else ("REVERSAL_FLIP" if is_reversal_flip else "POS1_M1_M5_SCALP")
+                        tranche_label = tier_spec["label"] if is_pyramid else ("REVERSAL_FLIP" if _u_is_reversal_flip else "POS1_M1_M5_SCALP")
                         db.record_capital_auto_trade(
                             chat_id=cid,
                             deal_id=str(deal_id),
