@@ -4921,12 +4921,18 @@ class CapitalAutonomousEngine:
             # Pillars 5, 0.8 & Invariant 53/77: Protects capital against overnight rollover financing drag
             # and broker 3x-10x spread blowout by flattening open intraday TradFi positions.
             # =========================================================================
+            # SUPER_SMART_CAP_V4
             now_utc_exit = datetime.datetime.now(datetime.timezone.utc)
-            utc_min_exit = now_utc_exit.hour * 60 + now_utc_exit.minute
-            is_overnight_flat_cash_window = (1230 <= utc_min_exit <= 1439)
+            try:
+                from zoneinfo import ZoneInfo
+                _ny_exit = now_utc_exit.astimezone(ZoneInfo("America/New_York"))
+                is_overnight_flat_cash_window = (_ny_exit.weekday() in (0, 1, 2, 3, 4) and _ny_exit.hour == 16 and 52 <= _ny_exit.minute <= 59)
+            except Exception:
+                utc_min_exit = now_utc_exit.hour * 60 + now_utc_exit.minute
+                is_overnight_flat_cash_window = (1312 <= utc_min_exit <= 1319)
 
             if is_overnight_flat_cash_window and not is_crypto:
-                flat_cash_eligible = (upl >= max(0.50, spread * 1.5)) or (upl >= 0.0)
+                flat_cash_eligible = (upl >= max(0.80, spread * 1.2))
                 if flat_cash_eligible:
                     tag_fc = "🌙 [OVERNIGHT SWAP SHIELD & FLAT CASH HARVEST]"
                     logger.info(
@@ -5026,6 +5032,34 @@ class CapitalAutonomousEngine:
             # Phase 4 (Parabolic & RSI > 80.0 Exhaustion): 85% Peak Profit Lock
             # =========================================================================
             eff_atr = float(cached_market.get("atr_15m") or cached_market.get("atr") or (trade_sl_dist / 2.2))
+
+            if r_gain >= 0.58 and upl >= max(1.50, spread_cost_usd * 2.2):
+                _be_buf = max(spread * 1.25, 0.85)
+                _fast_be_sl = round(entry_level + _be_buf, prec) if direction == "BUY" else round(entry_level - _be_buf, prec)
+                _need_fast_be = (direction == "BUY" and (sl <= 0 or sl < _fast_be_sl) and _fast_be_sl < current_price - spread) or (
+                    direction == "SELL" and (sl <= 0 or sl > _fast_be_sl) and _fast_be_sl > current_price + spread
+                )
+                if _need_fast_be:
+                    _res_fbe = engine.update_position_stops(deal_id=deal_id, stop_loss=_fast_be_sl)
+                    if _res_fbe.get("success"):
+                        sl = _fast_be_sl
+                        self._be_locked_set.add(deal_id)
+                        logger.info(f"⚡🔒 [FAST BREAKEVEN+ LOCK] {epic} ({direction}) locked @ {_fast_be_sl} (+{r_gain:.2f}R, UPL=${upl:+.2f})")
+
+            if peak_upl >= max(7.50, dollar_1r * 0.90) and upl <= (peak_upl * 0.66) and upl >= max(2.50, min_net_floor_usd * 2.5):
+                _spike_close = engine.close_position(deal_id=deal_id)
+                if _spike_close.get("success"):
+                    closed_count += 1
+                    self._peak_upl_cache.pop(deal_id, None)
+                    self._be_locked_set.discard(deal_id)
+                    logger.info(f"💰⚡ [IMPULSE PEAK HARVESTER] Banked ${upl:+.2f} from ${peak_upl:+.2f} peak on {epic} #{deal_id}!")
+                    try:
+                        import database as db
+                        db.update_capital_auto_trade_close(deal_id=str(deal_id), exit_price=current_price, pnl=upl)
+                    except Exception:
+                        pass
+                    continue
+
             if r_gain >= 1.20 and scale_tier < 0.5 and (upl >= min_net_floor_usd or upl >= max(0.30, spread * 1.0)):
                 if direction == "BUY":
                     p1_raw = round(entry_level - (0.5 * eff_atr), prec)

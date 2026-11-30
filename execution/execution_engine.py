@@ -493,9 +493,11 @@ class QuantGoldExecutionEngine:
                     )
                     is_naked_sl = (sl <= 0.0)
 
-                    # Dynamic breathing SL distance: max(spread * 5.0, level * 0.008, 25.0)
+                    # SUPER_SMART_EXEC_V4: Adaptive ATR breathing SL ($12-$20)
                     _, _, quote_spread = self.get_live_gold_price_quote()
-                    safe_dist = max(quote_spread * 5.0, level * 0.008, 25.0)
+                    _sig_pat = self.get_cached_gold_signal() or {}
+                    _atr_pat = float(_sig_pat.get("atr_15m") or 6.5)
+                    safe_dist = round(min(20.0, max(quote_spread * 4.5, _atr_pat * 2.2, 12.0)), 2)
 
                     if (is_naked_sl or is_suicidal_sl) and level > 0.0:
                         emergency_sl = round((level - safe_dist) if direction == "BUY" else (level + safe_dist), 2)
@@ -1066,56 +1068,63 @@ class QuantGoldExecutionEngine:
                 final_action = cand_action
                 reason = f"HIGH_CONFLUENCE_{final_action}: 19-TF Score {weighted_score:+.1f}, Win Prob {win_prob:.1f}%, Kalman Vel {kalman.get('latent_velocity', 0):+.4f}."
 
-        # Gate 0.8: Institutional Net Order Flow Force & Climax Exhaustion Trigger (AQ88 Invariant 120)
-        # Directly catches true exhausted tops to SELL and true exhausted bottoms to BUY
-        nof_data = math_data.get("net_order_flow_force", {})
-        ex_state = nof_data.get("exhaustion_state", "NEUTRAL_BALANCED")
-        if final_action == "HOLD":
-            if ex_state == "BULLS_EXHAUSTED_AT_TOP":
-                rsi_val = float(m15_tf.get("rsi", 50.0) or 50.0)
-                if rsi_val >= 50.0:
-                    final_action = "SELL"
-                    win_prob = max(win_prob, 85.0)
-                    reason = f"EXHAUSTED_TOP_SELL: Net Order Flow Bulls Exhausted at Top (Sell Force {nof_data.get('sell_force_pct', 70)}%, Upper Wick {nof_data.get('upper_wick_ratio', 0)*100:.1f}%, Kalman Vel {kalman.get('latent_velocity', 0):+.4f})."
-            elif ex_state == "BEARS_EXHAUSTED_AT_BOTTOM":
-                rsi_val = float(m15_tf.get("rsi", 50.0) or 50.0)
-                if rsi_val <= 50.0:
-                    final_action = "BUY"
-                    win_prob = max(win_prob, 85.0)
-                    reason = f"EXHAUSTED_BOTTOM_BUY: Net Order Flow Bears Exhausted at Bottom (Buy Force {nof_data.get('buy_force_pct', 70)}%, Lower Wick {nof_data.get('lower_wick_ratio', 0)*100:.1f}%, Kalman Vel {kalman.get('latent_velocity', 0):+.4f})."
-
-        # Dynamic Breathing Stop Loss & H1/H4 Institutional Structural Invalidation Anchor (Invariant 35 & 98):
-        # Strict Standard: SL Distance >= max(1.80 * H1_ATR, 1.15 * H4_ATR, 3.60 * ATR_15m, spread * 5.0, 0.0065 * Price)
+        # Gate 0.8: Super-Smart Liquidity Sweep (Top/Bottom) & Session Impulse Trigger
         m15_tf = mtf_data.get("timeframes", {}).get("M15", {}) if isinstance(mtf_data, dict) else {}
         h1_tf = mtf_data.get("timeframes", {}).get("H1", {}) if isinstance(mtf_data, dict) else {}
         h4_tf = mtf_data.get("timeframes", {}).get("H4", {}) if isinstance(mtf_data, dict) else {}
+        rsi_m15 = float(m15_tf.get("rsi", 50.0) or 50.0)
+        k_vel = float(kalman.get("latent_velocity", 0.0) or 0.0)
+        bayes_p = float(math_data.get("bayesian_win_probability", 50.0) or 50.0)
+
+        nof_data = math_data.get("net_order_flow_force", {})
+        ex_state = nof_data.get("exhaustion_state", "NEUTRAL_BALANCED")
+        u_wick = float(nof_data.get("upper_wick_ratio", 0.0) or 0.0)
+        l_wick = float(nof_data.get("lower_wick_ratio", 0.0) or 0.0)
+        buy_force = float(nof_data.get("buy_force_pct", 50.0) or 50.0)
+        sell_force = float(nof_data.get("sell_force_pct", 50.0) or 50.0)
+
+        if final_action == "HOLD":
+            if ex_state == "BULLS_EXHAUSTED_AT_TOP" and rsi_m15 >= 48.0:
+                final_action = "SELL"
+                win_prob = max(win_prob, 85.0)
+                reason = f"EXHAUSTED_TOP_SELL: Liquidity Sweep at Top (Sell Force {sell_force:.0f}%, Upper Wick {u_wick*100:.1f}%, Kalman {k_vel:+.4f})."
+            elif ex_state == "BEARS_EXHAUSTED_AT_BOTTOM" and rsi_m15 <= 52.0:
+                final_action = "BUY"
+                win_prob = max(win_prob, 85.0)
+                reason = f"EXHAUSTED_BOTTOM_BUY: Liquidity Sweep at Bottom (Buy Force {buy_force:.0f}%, Lower Wick {l_wick*100:.1f}%, Kalman {k_vel:+.4f})."
+            elif l_wick >= 0.45 and buy_force >= 60.0 and rsi_m15 <= 46.0 and k_vel >= -0.02:
+                final_action = "BUY"
+                win_prob = max(win_prob, 82.0)
+                reason = f"LIQUIDITY_SWEEP_BOTTOM_BUY: Lower-Wick Absorption ({l_wick*100:.0f}% wick, Buy Force {buy_force:.0f}%)."
+            elif u_wick >= 0.45 and sell_force >= 60.0 and rsi_m15 >= 54.0 and k_vel <= 0.02:
+                final_action = "SELL"
+                win_prob = max(win_prob, 82.0)
+                reason = f"LIQUIDITY_SWEEP_TOP_SELL: Upper-Wick Rejection ({u_wick*100:.0f}% wick, Sell Force {sell_force:.0f}%)."
+            elif weighted_score >= 16.0 and bayes_p >= 70.0 and k_vel > 0.02 and rsi_m15 < 73.0:
+                final_action = "BUY"
+                win_prob = max(win_prob, min(88.0, bayes_p + 6.0))
+                reason = f"IMPULSE_BREAKOUT_BUY: Strong Liquidity Thrust (19-TF {weighted_score:+.1f}, Bayes {bayes_p:.1f}%, Kalman {k_vel:+.4f})."
+            elif weighted_score <= -16.0 and bayes_p <= 30.0 and k_vel < -0.02 and rsi_m15 > 27.0:
+                final_action = "SELL"
+                win_prob = max(win_prob, min(88.0, (100.0 - bayes_p) + 6.0))
+                reason = f"IMPULSE_BREAKOUT_SELL: Strong Liquidity Thrust (19-TF {weighted_score:+.1f}, Bear Prob {100.0-bayes_p:.1f}%, Kalman {k_vel:+.4f})."
+
         m15_atr = float(m15_tf.get("atr", 6.5) or 6.5)
         h1_atr = float(h1_tf.get("atr", 14.0) or 14.0)
         h4_atr = float(h4_tf.get("atr", 26.0) or 26.0)
         if m15_atr < 2.0 or m15_atr > 35.0:
-            m15_atr = 6.5  # Sane default for Gold (XAUUSD)
+            m15_atr = 6.5
         if h1_atr < 4.0 or h1_atr > 50.0:
             h1_atr = 14.0
         if h4_atr < 8.0 or h4_atr > 80.0:
             h4_atr = 26.0
 
-        raw_sl_dist = max(
-            1.80 * h1_atr,
-            1.15 * h4_atr,
-            3.60 * m15_atr,
-            spread * 5.00,
-            0.0065 * curr_p
-        )
-        # Institutional Breathing Room: clamped dynamically between $25.00 and $35.00 (250 - 350 pips)
-        sl_distance = round(max(25.00, min(35.00, raw_sl_dist)), 2)
+        raw_sl_dist = max(2.05 * m15_atr, 0.95 * h1_atr, spread * 4.50 + 4.00)
+        sl_distance = round(max(10.50, min(22.00, raw_sl_dist)), 2)
 
-        # Multi-Tier Asymmetric Targets (R:R >= 1:1.25 to 1:3.50):
-        # TP1 (+1.25R / $32-$43): High hit-rate -> shifts SL to Breakeven Armor, locking trade at 0.00R Free Roll
-        tp1_distance = round(max(sl_distance * 1.25, 32.0), 2)
-        # TP2 (+2.20R / $55-$77): Guaranteed Cash Profit Floor (Banks 50% lot cash profit)
-        tp2_distance = round(max(sl_distance * 2.20, 55.0), 2)
-        # TP3 (+3.50R / $90-$125): Institutional Moonshot Runner
-        tp3_distance = round(max(sl_distance * 3.50, 90.0), 2)
+        tp1_distance = round(max(sl_distance * 1.50, spread * 6.0 + 8.0), 2)
+        tp2_distance = round(max(sl_distance * 2.50, tp1_distance + 9.0), 2)
+        tp3_distance = round(max(sl_distance * 4.00, tp2_distance + 15.0), 2)
 
         prospective_buy = {
             "entry": round(curr_p, 2),
@@ -1132,66 +1141,49 @@ class QuantGoldExecutionEngine:
             "tp3": round(curr_p - tp3_distance, 2),
         }
 
-        # Resolve Dominant Trend Bias with multi-factor confluence
         if weighted_score < -5.0 or counts.get("bearish", 0) > counts.get("bullish", 0):
             dominant_bias = "SELL"
         elif weighted_score > 5.0 or counts.get("bullish", 0) > counts.get("bearish", 0):
             dominant_bias = "BUY"
         else:
-            dominant_bias = "BUY" if kalman.get("latent_velocity", 0.0) >= 0 else "SELL"
+            dominant_bias = "BUY" if k_vel >= 0 else "SELL"
 
         if final_action == "BUY":
-            sl_price = prospective_buy["sl"]
-            tp1_price = prospective_buy["tp1"]
-            tp2_price = prospective_buy["tp2"]
-            tp3_price = prospective_buy["tp3"]
+            sl_price, tp1_price, tp2_price, tp3_price = prospective_buy["sl"], prospective_buy["tp1"], prospective_buy["tp2"], prospective_buy["tp3"]
         elif final_action == "SELL":
-            sl_price = prospective_sell["sl"]
-            tp1_price = prospective_sell["tp1"]
-            tp2_price = prospective_sell["tp2"]
-            tp3_price = prospective_sell["tp3"]
+            sl_price, tp1_price, tp2_price, tp3_price = prospective_sell["sl"], prospective_sell["tp1"], prospective_sell["tp2"], prospective_sell["tp3"]
+        elif dominant_bias == "BUY":
+            sl_price, tp1_price, tp2_price, tp3_price = prospective_buy["sl"], prospective_buy["tp1"], prospective_buy["tp2"], prospective_buy["tp3"]
         else:
-            # Lock single-direction prospective levels according to dominant bias
-            if dominant_bias == "BUY":
-                sl_price = prospective_buy["sl"]
-                tp1_price = prospective_buy["tp1"]
-                tp2_price = prospective_buy["tp2"]
-                tp3_price = prospective_buy["tp3"]
-            else:
-                sl_price = prospective_sell["sl"]
-                tp1_price = prospective_sell["tp1"]
-                tp2_price = prospective_sell["tp2"]
-                tp3_price = prospective_sell["tp3"]
+            sl_price, tp1_price, tp2_price, tp3_price = prospective_sell["sl"], prospective_sell["tp1"], prospective_sell["tp2"], prospective_sell["tp3"]
 
-        # VIP_GOLD_SHIELD_V2_WIRED: 24/5 Spread, Rollover, Red News & Black Swan Filter
-        _shield_info = {"approved": True, "reason": "STANDBY", "spread": round(spread, 2)}
+        _shield_info = {"approved": True, "reason": "STANDBY", "spread": round(spread, 2), "atr_15m": round(m15_atr, 2)}
         if final_action in ("BUY", "SELL"):
             try:
                 from vip_gold_shield import get_vip_gold_shield
-                _loc = locals()
-                _atr_est = float(
-                    _loc.get("atr_15m") or _loc.get("atr_m15") or _loc.get("atr")
-                    or (abs(tp1_price - curr_p) / 1.5 if (tp1_price and curr_p) else 8.0)
-                )
-                _sl_d = abs(curr_p - sl_price) if (sl_price and curr_p) else 0.0
-                _tp_d = abs(tp1_price - curr_p) if (tp1_price and curr_p) else 0.0
-                _rr_est = (_tp_d / _sl_d) if _sl_d > 0 else 1.8
+                _sl_d = abs(curr_p - sl_price) if (sl_price and curr_p) else sl_distance
+                _tp1_d = abs(tp1_price - curr_p) if (tp1_price and curr_p) else tp1_distance
+                _tp2_d = abs(tp2_price - curr_p) if (tp2_price and curr_p) else tp2_distance
+                _rr_est = ((0.50 * _tp1_d + 0.50 * _tp2_d) / _sl_d) if _sl_d > 0 else 2.00
                 _verdict = get_vip_gold_shield().evaluate_signal_gate(
-                    bid=bid, offer=ask, atr_m15=_atr_est, win_prob_pct=win_prob, rr_ratio=_rr_est
+                    bid=bid, offer=ask, atr_m15=m15_atr, win_prob_pct=win_prob, rr_ratio=_rr_est
                 )
                 _shield_info = {
                     "approved": _verdict.approved,
                     "reason": _verdict.reason,
                     "order_mode": _verdict.order_mode,
                     "spread": _verdict.live_spread_usd,
+                    "atr_15m": round(m15_atr, 2),
                 }
+                if _verdict.approved and _verdict.sl_volatility_mult > 1.02:
+                    _adj_sl = min(25.0, round(sl_distance * _verdict.sl_volatility_mult, 2))
+                    sl_price = round(curr_p - _adj_sl, 2) if final_action == "BUY" else round(curr_p + _adj_sl, 2)
                 if not _verdict.approved:
                     logger.warning(f"🛡️ [VIP GOLD SHIELD] BLOCKED {final_action} SIGNAL | {_verdict.reason} | Spread=${spread:.2f}")
                     final_action = "HOLD"
                     reason = f"🛡️ [VIP SHIELD BLOCKED: {_verdict.reason}] | {reason}"
             except Exception as _sh_err:
                 logger.debug(f"VIP Gold Shield signal gate note: {_sh_err}")
-
         res = {
             "timestamp": time.time(),
             "asset": "GOLD",
@@ -1199,6 +1191,7 @@ class QuantGoldExecutionEngine:
             "bid": round(bid, 2),
             "ask": round(ask, 2),
             "spread": round(spread, 2),
+            "atr_15m": round(m15_atr, 2),
             "action": final_action,
             "dominant_bias": dominant_bias,
             "confidence": round(win_prob, 1),
@@ -1478,7 +1471,7 @@ class QuantGoldExecutionEngine:
             now_limit = time.time()
             limit_throttle_ok = (now_limit - getattr(self, "_last_in_memory_limit_hit_ts", 0.0)) >= 30.0
 
-            if action == "HOLD" and not has_existing and not is_reversal_flip_trigger and limit_throttle_ok:
+            if action == "HOLD" and not is_reversal_flip_trigger and limit_throttle_ok:
                 dom_bias = signal_data.get("dominant_bias", "BUY")
                 tv_sum = signal_data.get("tradingview_summary", {})
                 fib_sum = tv_sum.get("fibonacci", {})
@@ -1870,28 +1863,109 @@ class QuantGoldExecutionEngine:
                         logger.debug(f"User {cid} already reached max Gold positions ({len(open_gold_trades)}/{max_user_pos}). Skipping.")
                         return {"chat_id": cid, "success": False, "reason": f"Max positions reached ({len(open_gold_trades)}/{max_user_pos})"}
 
-                    if not is_reversal_flip and len(open_gold_trades) > 0:
-                        existing = open_gold_trades[0]
-                        existing_dir = str(existing.get("direction", "")).upper()
-                        if existing_dir and action and existing_dir != action:
-                            logger.info(
-                                f"🛡️ [OPPOSING SIGNAL VETO] User {cid} holds open {existing_dir} trade. "
-                                f"New opposing {action} signal strictly muted to prevent hedge-lock collisions."
-                            )
-                            return {"chat_id": cid, "success": False, "reason": f"Opposing {existing_dir} trade held (anti-hedge lock)"}
+                    # SUPER SMART OPPOSITE LIQUIDITY HARVEST & 5-TIER PYRAMIDING
+                    if not hasattr(self, "_user_stack_cd"):
+                        self._user_stack_cd = {}
 
-                    # Price Separation Guard: Prevent duplicate order execution at exact same tick in SAME direction
+                    b_pos_live = []
+                    try:
+                        b_pos_live = await asyncio.wait_for(asyncio.to_thread(u_eng.get_open_positions), timeout=3.0) if u_eng else []
+                    except Exception:
+                        b_pos_live = []
+
+                    broker_gold = []
+                    for p_item in (b_pos_live or []):
+                        p_sub = p_item.get("position", p_item)
+                        p_epic = str(p_item.get("market", {}).get("epic") or p_sub.get("epic") or "").upper()
+                        if p_epic == "GOLD":
+                            broker_gold.append(p_item)
+
+                    opp_broker = []
+                    opp_net_upl = 0.0
+                    for bp in broker_gold:
+                        p_sub = bp.get("position", bp)
+                        bp_dir = str(p_sub.get("direction", "")).upper()
+                        if bp_dir and action and bp_dir != action:
+                            opp_broker.append(bp)
+                            raw_upl = p_sub.get("upl") if p_sub.get("upl") is not None else p_sub.get("profit")
+                            if raw_upl is not None:
+                                opp_net_upl += float(raw_upl)
+                            else:
+                                bp_lvl = float(p_sub.get("level") or p_sub.get("openLevel") or current_price)
+                                bp_sz = float(p_sub.get("size") or 0.01)
+                                opp_net_upl += ((current_price - bp_lvl) if bp_dir == "BUY" else (bp_lvl - current_price)) * bp_sz
+
+                    if not is_reversal_flip and (len(opp_broker) > 0 or any(str(t.get("direction", "")).upper() != action for t in open_gold_trades)):
+                        if (opp_net_upl >= 0.80 and confidence >= 74.0) or (confidence >= 87.0):
+                            for bp in opp_broker:
+                                p_sub = bp.get("position", bp)
+                                bp_id = p_sub.get("dealId") or p_sub.get("deal_id")
+                                bp_dir = str(p_sub.get("direction", "")).upper()
+                                if bp_id:
+                                    try:
+                                        await asyncio.to_thread(u_eng.close_position, deal_id=bp_id)
+                                        if hasattr(db, "update_capital_auto_trade_close"):
+                                            db.update_capital_auto_trade_close(str(bp_id), exit_price=current_price, pnl=opp_net_upl)
+                                        logger.info(f"💰🔄 [LIQUIDITY HARVEST & FLIP] Closed {bp_dir} #{bp_id} (UPL: ${opp_net_upl:+.2f}) -> Flip {action} @ ${current_price:.2f}!")
+                                    except Exception as e_hf:
+                                        logger.warning(f"Error harvesting opposing deal {bp_id}: {e_hf}")
+                            for ot in open_gold_trades:
+                                if str(ot.get("direction", "")).upper() != action:
+                                    d_id = ot.get("deal_id")
+                                    if d_id and hasattr(db, "update_capital_auto_trade_close"):
+                                        try:
+                                            db.update_capital_auto_trade_close(str(d_id), exit_price=current_price, pnl=0.0)
+                                        except Exception:
+                                            pass
+                            is_reversal_flip = True
+                            open_gold_trades = [t for t in open_gold_trades if str(t.get("direction", "")).upper() == action]
+                            broker_gold = [bp for bp in broker_gold if str(bp.get("position", bp).get("direction", "")).upper() == action]
+                        else:
+                            logger.info(f"🛡️ [OPPOSING SIGNAL VETO] User {cid} holds opposing trade (UPL=${opp_net_upl:+.2f}, Conf={confidence:.1f}%).")
+                            return {"chat_id": cid, "success": False, "reason": "Opposing trade held (awaiting profit harvest / high-shock flip)"}
+
+                    same_count = max(len(open_gold_trades), len(broker_gold))
+                    if same_count >= max_user_pos:
+                        return {"chat_id": cid, "success": False, "reason": f"Max positions reached ({same_count}/{max_user_pos})"}
+
+                    if same_count > 0 and (time.time() - float(self._user_stack_cd.get(cid, 0.0) or 0.0)) < 20.0:
+                        return {"chat_id": cid, "success": False, "reason": "Pyramiding 20s cooldown active"}
+
+                    eff_sep = 2.40 if confidence >= 84.0 else (3.60 if confidence >= 75.0 else max(4.50, min(float(min_separation or 4.50), 6.50)))
+
+                    same_net_upl = 0.0
+                    for bp in broker_gold:
+                        p_sub = bp.get("position", bp)
+                        if str(p_sub.get("direction", "")).upper() == action:
+                            bp_lvl = float(p_sub.get("level") or p_sub.get("openLevel") or current_price)
+                            bp_sz = float(p_sub.get("size") or 0.01)
+                            bp_sl = float(p_sub.get("stopLevel") or 0.0)
+                            bp_id = p_sub.get("dealId") or p_sub.get("deal_id")
+                            raw_u = p_sub.get("upl")
+                            same_net_upl += float(raw_u) if raw_u is not None else (((current_price - bp_lvl) if action == "BUY" else (bp_lvl - current_price)) * bp_sz)
+                            if abs(bp_lvl - current_price) < eff_sep:
+                                return {"chat_id": cid, "success": False, "reason": f"Within ${eff_sep:.2f} pyramid spacing of ${bp_lvl:.2f}"}
+
+                            move_fav = (current_price - bp_lvl) if action == "BUY" else (bp_lvl - current_price)
+                            if bp_id and move_fav >= 3.80:
+                                be_sl = round(bp_lvl + 0.85, 2) if action == "BUY" else round(bp_lvl - 0.85, 2)
+                                need_be = (action == "BUY" and (bp_sl <= 0 or bp_sl < be_sl)) or (action == "SELL" and (bp_sl <= 0 or bp_sl > be_sl))
+                                if need_be:
+                                    try:
+                                        await asyncio.to_thread(u_eng.update_position_stops, deal_id=bp_id, stop_loss=be_sl)
+                                        logger.info(f"🛡️🔒 [PYRAMID ARMOR] Locked #{bp_id} at Breakeven+ (${be_sl:.2f}) before stacking!")
+                                    except Exception:
+                                        pass
+
                     for ot in open_gold_trades:
                         if str(ot.get("direction", "")).upper() == action:
                             ot_entry = float(ot.get("entry_price", 0.0) or 0.0)
-                            if abs(ot_entry - current_price) < min_separation:
-                                logger.info(
-                                    f"🛡️ [PRICE SEPARATION GUARD] User {cid} holds open trade near ${ot_entry:.2f}. "
-                                    f"New entry ${current_price:.2f} within ${min_separation:.2f} buffer. Skipping cluster duplicate."
-                                )
-                                return {"chat_id": cid, "success": False, "reason": f"Price separation buffer (${min_separation:.2f}) - already held"}
+                            if ot_entry > 0 and abs(ot_entry - current_price) < eff_sep:
+                                return {"chat_id": cid, "success": False, "reason": f"Within ${eff_sep:.2f} DB spacing of ${ot_entry:.2f}"}
 
-                    # ── STEP C: DAILY CAPITAL GOVERNOR CHECK ──
+                    if same_count >= 3 and same_net_upl < 0.0 and confidence < 85.0:
+                        return {"chat_id": cid, "success": False, "reason": "Tier 4-5 requires net positive UPL or >=85% conviction"}
+
                     if not is_admin:
                         try:
                             from portfolio_circuit_breaker import is_capital_daily_locked
@@ -1899,71 +1973,30 @@ class QuantGoldExecutionEngine:
                             if chk_bal_gov > 0:
                                 is_locked, lock_reason, _ = is_capital_daily_locked(cid, current_balance=chk_bal_gov, is_demo=effective_is_demo)
                                 if is_locked:
-                                    logger.info(
-                                        f"👑 [DAILY GOVERNOR ACTIVE] User {cid} trading paused today: {lock_reason}. "
-                                        f"Capital strictly preserved under Invariant 52."
-                                    )
                                     return {"chat_id": cid, "success": False, "reason": f"Daily Governor paused ({lock_reason})"}
-                        except Exception as e_gov:
-                            logger.debug(f"Daily Governor check note for user {cid}: {e_gov}")
+                        except Exception:
+                            pass
 
-                    # ── STEP D: BROKER PRE-FLIGHT RECONCILIATION ──
-                    try:
-                        b_pos = await asyncio.wait_for(asyncio.to_thread(u_eng.get_open_positions), timeout=3.0) if u_eng else []
-                        broker_gold = []
-                        for p_item in (b_pos or []):
-                            p_sub = p_item.get("position", p_item)
-                            p_epic = str(p_item.get("market", {}).get("epic") or p_sub.get("epic") or "").upper()
-                            if p_epic == "GOLD":
-                                broker_gold.append(p_item)
-
-                        if is_reversal_flip:
-                            for bp in broker_gold:
-                                p_sub = bp.get("position", bp)
-                                bp_dir = str(p_sub.get("direction", "")).upper()
-                                bp_id = p_sub.get("dealId") or p_sub.get("deal_id")
-                                if bp_dir != action and bp_id:
-                                    try:
-                                        await asyncio.to_thread(u_eng.close_position, deal_id=bp_id)
-                                        logger.info(f"🔄 [BROKER REVERSAL FLIP] Closed broker opposing {bp_dir} deal {bp_id} for user {cid}")
-                                    except Exception as e_b_rf:
-                                        logger.warning(f"Error closing broker opposing deal {bp_id}: {e_b_rf}")
-                            b_pos = await asyncio.wait_for(asyncio.to_thread(u_eng.get_open_positions), timeout=3.0) if u_eng else []
-                            broker_gold = [p for p in (b_pos or []) if str(p.get("market", {}).get("epic") or p.get("position", p).get("epic") or "").upper() == "GOLD"]
-
-                        if len(broker_gold) >= max_user_pos:
-                            logger.debug(f"User {cid} already has max GOLD positions ({len(broker_gold)}/{max_user_pos}) on broker. Skipping duplicate order placement.")
-                            return {"chat_id": cid, "success": False, "reason": f"Broker max positions ({len(broker_gold)}/{max_user_pos})"}
-
-                        for bp in broker_gold:
-                            p_sub = bp.get("position", bp)
-                            bp_dir = str(p_sub.get("direction", "")).upper()
-                            if bp_dir == action:
-                                bp_lvl = float(p_sub.get("level") or p_sub.get("openLevel") or current_price)
-                                if abs(bp_lvl - current_price) < min_separation:
-                                    logger.debug(f"User {cid} holds broker {bp_dir} position near ${bp_lvl:.2f}. Skipping cluster duplicate.")
-                                    return {"chat_id": cid, "success": False, "reason": f"Broker position near ${bp_lvl:.2f} held"}
-                    except Exception as e_chk_pos:
-                        logger.debug(f"Pre-flight broker check note for {cid}: {e_chk_pos}")
-
-                    # ── STEP E: ORDER EXECUTION ──
-                    lot_size = calculate_capital_gold_lot_size(
-                        budget=budget,
-                        current_price=current_price,
-                        confidence=confidence,
-                        leverage=500.0
+                    lot_size = calculate_capital_gold_lot_size(budget=budget, current_price=current_price, confidence=confidence, leverage=500.0)
+                    _base_sl_d = abs(current_price - float(sl)) if (sl and float(sl) > 0) else 13.0
+                    _tier_num = min(5, same_count + 1)
+                    _mult_map = {1: 1.50, 2: 2.50, 3: 3.50, 4: 5.00, 5: 5.00}
+                    _tier_tp = tp1 if _tier_num == 1 else (
+                        round(current_price + _base_sl_d * _mult_map[_tier_num], 2) if action == "BUY"
+                        else round(current_price - _base_sl_d * _mult_map[_tier_num], 2)
                     )
 
+                    self._user_stack_cd[cid] = time.time()
                     order_res = await asyncio.to_thread(
                         u_eng.execute_smart_tradfi_order,
                         epic="GOLD",
                         direction=action,
                         size=lot_size,
                         sl=sl,
-                        tp=tp1,
+                        tp=_tier_tp,
                         bypass_quant_eval=True,
                         bypass_citadel=True,
-                        setup_type=setup_type,
+                        setup_type=f"{setup_type}_T{_tier_num}",
                         max_positions=max_user_pos,
                         allow_pyramiding=True,
                         single_compact=True
