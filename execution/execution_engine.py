@@ -1179,7 +1179,15 @@ class QuantGoldExecutionEngine:
                     _adj_sl = min(25.0, round(sl_distance * _verdict.sl_volatility_mult, 2))
                     sl_price = round(curr_p - _adj_sl, 2) if final_action == "BUY" else round(curr_p + _adj_sl, 2)
                 if not _verdict.approved:
-                    logger.warning(f"🛡️ [VIP GOLD SHIELD] BLOCKED {final_action} SIGNAL | {_verdict.reason} | Spread=${spread:.2f}")
+                    _bw_now = time.time()
+                    _bw_key = f"{final_action}:{str(_verdict.reason).split('(')[0]}"
+                    _bw_map = getattr(self, "_shield_warn_ts", None)
+                    if _bw_map is None:
+                        self._shield_warn_ts = {}
+                        _bw_map = self._shield_warn_ts
+                    if (_bw_now - float(_bw_map.get(_bw_key, 0.0) or 0.0)) >= 60.0:
+                        _bw_map[_bw_key] = _bw_now
+                        logger.warning(f"🛡️ [VIP GOLD SHIELD] BLOCKED {final_action} SIGNAL | {_verdict.reason} | Spread=${spread:.2f} (60s throttle)")
                     final_action = "HOLD"
                     reason = f"🛡️ [VIP SHIELD BLOCKED: {_verdict.reason}] | {reason}"
             except Exception as _sh_err:
@@ -1445,6 +1453,14 @@ class QuantGoldExecutionEngine:
             pending_rev = getattr(self, "_pending_reversal_action", None)
             is_reversal_flip_trigger = False
             in_memory_limit_setup = None
+            _apx_f = getattr(self, "_apex_armed_flip", None)
+            if isinstance(_apx_f, tuple) and _apx_f[0] in ("BUY", "SELL"):
+                self._apex_armed_flip = None
+                if (time.time() - float(_apx_f[1] or 0.0)) <= 45.0:
+                    pending_rev = _apx_f[0]
+            if pending_rev in ["BUY", "SELL"] and (time.time() - float(getattr(self, "_pending_reversal_ts", time.time()) or 0.0)) > 45.0:
+                self._pending_reversal_action = None
+                pending_rev = None
             if pending_rev in ["BUY", "SELL"]:
                 action = pending_rev
                 self._pending_reversal_action = None
@@ -1485,9 +1501,10 @@ class QuantGoldExecutionEngine:
                 candidate_setup = None
                 candidate_level = 0.0
 
-                if dom_bias == "BUY":
-                    # Buy Limit Station: Price retested Golden Pocket or Lower OLS Band
-                    if gp_618 >= 3500.0 and abs(current_price - gp_618) <= spread_buf:
+                _lim_ws = float(signal_data.get("mtf_summary", {}).get("weighted_score", 0.0) or 0.0)
+                _ols_mid = ((ols_u + ols_l) * 0.5) if (ols_u > ols_l >= 3500.0) else 0.0
+                if dom_bias == "BUY" and _lim_ws >= -4.0:
+                    if gp_618 >= 3500.0 and abs(current_price - gp_618) <= spread_buf and (_ols_mid <= 0.0 or gp_618 <= _ols_mid + 1.5):
                         candidate_dir = "BUY"
                         candidate_setup = "LIMIT_GOLDEN_POCKET_BUY"
                         candidate_level = gp_618
@@ -1495,13 +1512,12 @@ class QuantGoldExecutionEngine:
                         candidate_dir = "BUY"
                         candidate_setup = "LIMIT_OLS_LOWER_BUY"
                         candidate_level = ols_l
-                elif dom_bias == "SELL":
-                    # Sell Limit Station: Price rallied into Upper OLS Band or Fib Resistance
+                elif dom_bias == "SELL" and _lim_ws <= 4.0:
                     if ols_u >= 3500.0 and abs(current_price - ols_u) <= spread_buf:
                         candidate_dir = "SELL"
                         candidate_setup = "LIMIT_OLS_UPPER_SELL"
                         candidate_level = ols_u
-                    elif gp_618 >= 3500.0 and abs(current_price - gp_618) <= spread_buf:
+                    elif gp_618 >= 3500.0 and abs(current_price - gp_618) <= spread_buf and (_ols_mid <= 0.0 or gp_618 >= _ols_mid - 1.5):
                         candidate_dir = "SELL"
                         candidate_setup = "LIMIT_FIB_RESISTANCE_SELL"
                         candidate_level = gp_618
@@ -1574,21 +1590,48 @@ class QuantGoldExecutionEngine:
             if action in ["BUY", "SELL"]:
                 is_reversal_flip = is_reversal_flip_trigger
                 is_pyramid = False
+                _m_sum_c = signal_data.get("math_summary", {})
+                _kv_c = float(_m_sum_c.get("kalman_velocity", 0.0) or 0.0)
+                _atr_c = float(signal_data.get("atr_15m", 6.5) or 6.5)
+                _sp_c = float(signal_data.get("spread", 0.50) or 0.50)
+
+                _last_apx = getattr(self, "_last_apex_harvest", None)
+                if not has_existing and not is_reversal_flip_trigger and isinstance(_last_apx, dict):
+                    _apx_age = now - float(_last_apx.get("ts", 0.0) or 0.0)
+                    if _apx_age <= 180.0 and _last_apx.get("dir") == action:
+                        _pk_p = float(_last_apx.get("peak_price", current_price) or current_price)
+                        _pb_req = max(2.80, min(5.50, _atr_c * 0.45))
+                        _chase_buy = (action == "BUY" and current_price >= (_pk_p - _pb_req) and not (current_price > _pk_p + 0.80 and confidence >= 82.0 and _kv_c >= 0.035))
+                        _chase_sell = (action == "SELL" and current_price <= (_pk_p + _pb_req) and not (current_price < _pk_p - 0.80 and confidence >= 82.0 and _kv_c <= -0.035))
+                        if _chase_buy or _chase_sell:
+                            return {
+                                "status": "ANTI_PEAK_CHASE_GUARD",
+                                "action": action,
+                                "peak_price": round(_pk_p, 2),
+                                "current_price": round(current_price, 2),
+                            }
 
                 if has_existing:
                     if action != existing_dir:
-                        # Opposing Signal -> Evaluate Trend Reversal Flip (Prompt & Decisive Edge)
-                        if confidence >= 62.0 or abs(weighted_score) >= 25.0:
+                        _ent_ref = float(self._active_gold_entry_price or 0.0)
+                        _fav_pts = ((current_price - _ent_ref) if existing_dir == "BUY" else (_ent_ref - current_price)) if _ent_ref > 0 else 0.0
+                        _dir_ok = (action == "BUY" and weighted_score >= -6.0 and _kv_c >= -0.01) or (action == "SELL" and weighted_score <= 6.0 and _kv_c <= 0.01)
+                        _shock_ok = (action == "BUY" and weighted_score >= 20.0 and _kv_c >= 0.02) or (action == "SELL" and weighted_score <= -20.0 and _kv_c <= -0.02)
+                        _flip_cd_ok = (now - float(getattr(self, "_last_flip_exec_ts", 0.0) or 0.0)) >= 75.0
+
+                        _allow_flip = (
+                            is_reversal_flip_trigger
+                            or (_fav_pts >= max(1.50, _sp_c * 2.2) and confidence >= 70.0 and _dir_ok)
+                            or (_flip_cd_ok and confidence >= 88.0 and _shock_ok)
+                        )
+                        if _allow_flip:
                             is_reversal_flip = True
+                            self._last_flip_exec_ts = now
                             logger.info(
-                                f"🔄 [TREND REVERSAL FLIP DETECTED] High-conviction {action} signal (Confidence: {confidence:.1f}%, Score: {weighted_score:+.1f}) "
-                                f"opposes current {existing_dir} position. Engaging Reversal Flip Protocol!"
+                                f"🔄 [SUPER SMART REVERSAL FLIP] {existing_dir} -> {action} approved "
+                                f"(Move: {_fav_pts:+.2f} pts, Conf: {confidence:.1f}%, 19-TF: {weighted_score:+.1f}, Kalman: {_kv_c:+.4f})!"
                             )
                         else:
-                            logger.info(
-                                f"🛡️ [REVERSAL FILTER] Opposing {action} signal confidence ({confidence:.1f}%) < 62.0% and score ({weighted_score:+.1f}) < 25.0. "
-                                f"Holding existing {existing_dir} trade."
-                            )
                             return {
                                 "status": "MANAGING_ACTIVE_TRADE",
                                 "deal_id": self._active_gold_deal_id,
@@ -2503,11 +2546,123 @@ class QuantGoldExecutionEngine:
                         except Exception as e_exh:
                             logger.debug(f"Exhaustion check note: {e_exh}")
 
-                if is_shock_pts or is_shock_upl or is_exhaustion_harvest:
-                    harvest_tag = "MICRO-EXHAUSTION HARVEST" if is_exhaustion_harvest else "FLASH SHOCK HARVEST"
+                # APEX_HARVEST_FLIP_V5: Instant Top/Bottom TP & Bi-Directional Flip Engine
+                is_apex_tp = False
+                apex_flip_dir = None
+                apex_reason_tag = "APEX TOP/BOTTOM HARVEST"
+                try:
+                    _sig_l = self.get_cached_gold_signal() or {}
+                    _ms_l = _sig_l.get("math_summary", {})
+                    _kv_l = float(_ms_l.get("kalman_velocity", 0.0) or 0.0)
+                    _nof_l = _ms_l.get("net_order_flow_force", {})
+                    _bf_l = float(_nof_l.get("buy_force_pct", 50.0) or 50.0)
+                    _sf_l = float(_nof_l.get("sell_force_pct", 50.0) or 50.0)
+                    _ex_l = str(_nof_l.get("exhaustion_state", "NEUTRAL_BALANCED"))
+                    _ws_l = float(_sig_l.get("mtf_summary", {}).get("weighted_score", 0.0) or 0.0)
+                    _sa_l = str(_sig_l.get("action", "HOLD")).upper()
+                    _sc_l = float(_sig_l.get("confidence", 0.0) or 0.0)
+
+                    _uw_l, _lw_l, _bar_rev = 0.0, 0.0, False
+                    _df_f = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)("M1")
+                    if _df_f is None or len(_df_f) < 2:
+                        _df_f = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)("M5")
+                    if _df_f is not None and len(_df_f) >= 2:
+                        _ch = float(_df_f["high"].iloc[-1])
+                        _cl = float(_df_f["low"].iloc[-1])
+                        _co = float(_df_f["open"].iloc[-1])
+                        _cc = float(_df_f["close"].iloc[-1])
+                        _cr = max(0.12, _ch - _cl)
+                        _uw_l = max(0.0, _ch - max(_co, _cc)) / _cr
+                        _lw_l = max(0.0, min(_co, _cc) - _cl) / _cr
+                        _bar_rev = (_cc < _co) if dir_side == "BUY" else (_cc > _co)
+
+                    _is_surging = (
+                        (dir_side == "BUY" and _kv_l >= 0.032 and _bf_l >= 60.0 and _uw_l < 0.32 and _ex_l != "BULLS_EXHAUSTED_AT_TOP")
+                        or (dir_side == "SELL" and _kv_l <= -0.032 and _sf_l >= 60.0 and _lw_l < 0.32 and _ex_l != "BEARS_EXHAUSTED_AT_BOTTOM")
+                    )
+
+                    _pb_pts = max(0.0, current_peak_pts - pnl_pts)
+                    _ret_r = (pnl_pts / current_peak_pts) if current_peak_pts > 0 else 1.0
+                    _net_ok = (pnl_pts >= max(1.85, spread * 2.6)) and (upl >= max(0.90, spread * 1.5))
+
+                    if _is_surging and _ret_r >= 0.72:
+                        is_exhaustion_harvest = False
+
+                    if dir_side == "BUY":
+                        _climax_turn = (
+                            _ex_l == "BULLS_EXHAUSTED_AT_TOP"
+                            or (_sf_l >= 57.0 and _kv_l <= 0.010)
+                            or (_uw_l >= 0.35 and _bar_rev)
+                            or (_kv_l <= -0.015)
+                            or (_sa_l == "SELL" and _sc_l >= 68.0)
+                        )
+                        _flip_ready = (
+                            ((_ex_l == "BULLS_EXHAUSTED_AT_TOP" or _uw_l >= 0.36 or _bar_rev) and _sf_l >= 59.0 and _kv_l <= -0.008 and _ws_l <= 14.0)
+                            or (_sf_l >= 65.0 and _kv_l <= -0.022 and _ws_l <= 8.0)
+                            or (_sa_l == "SELL" and _sc_l >= 72.0 and _ws_l <= 10.0)
+                        )
+                    else:
+                        _climax_turn = (
+                            _ex_l == "BEARS_EXHAUSTED_AT_BOTTOM"
+                            or (_bf_l >= 57.0 and _kv_l >= -0.010)
+                            or (_lw_l >= 0.35 and _bar_rev)
+                            or (_kv_l >= 0.015)
+                            or (_sa_l == "BUY" and _sc_l >= 68.0)
+                        )
+                        _flip_ready = (
+                            ((_ex_l == "BEARS_EXHAUSTED_AT_BOTTOM" or _lw_l >= 0.36 or _bar_rev) and _bf_l >= 59.0 and _kv_l >= 0.008 and _ws_l >= -14.0)
+                            or (_bf_l >= 65.0 and _kv_l >= 0.022 and _ws_l >= -8.0)
+                            or (_sa_l == "BUY" and _sc_l >= 72.0 and _ws_l >= -10.0)
+                        )
+
+                    if _net_ok and not _is_surging:
+                        if _flip_ready and _pb_pts >= 0.25:
+                            is_apex_tp = True
+                            apex_flip_dir = "SELL" if dir_side == "BUY" else "BUY"
+                            apex_reason_tag = f"APEX TP + INSTANT {apex_flip_dir} FLIP"
+                        elif current_peak_pts >= 2.40 and _climax_turn and _pb_pts >= max(0.32, current_peak_pts * 0.09):
+                            is_apex_tp = True
+                            if _flip_ready:
+                                apex_flip_dir = "SELL" if dir_side == "BUY" else "BUY"
+                                apex_reason_tag = f"APEX TP + INSTANT {apex_flip_dir} FLIP"
+                            else:
+                                apex_reason_tag = "SNIPER APEX TOP/BOTTOM TP"
+                        elif (
+                            (current_peak_pts >= 10.0 and _ret_r <= 0.85)
+                            or (current_peak_pts >= 5.0 and _ret_r <= 0.80)
+                            or (current_peak_pts >= 2.75 and _ret_r <= 0.76)
+                        ):
+                            is_apex_tp = True
+                            if _flip_ready:
+                                apex_flip_dir = "SELL" if dir_side == "BUY" else "BUY"
+                                apex_reason_tag = f"HIGH-RETENTION TP + {apex_flip_dir} FLIP"
+                            else:
+                                apex_reason_tag = "HIGH-RETENTION PEAK LOCK TP"
+
+                    if not is_apex_tp and pnl_pts >= 3.80 and cid:
+                        _lock_frac = 0.78 if pnl_pts >= 12.0 else (0.68 if pnl_pts >= 6.5 else 0.56)
+                        _step_sl = round((entry_p + pnl_pts * _lock_frac) if dir_side == "BUY" else (entry_p - pnl_pts * _lock_frac), 2)
+                        _cur_sl = float(locals().get("sl") or 0.0)
+                        _sl_better = (
+                            (dir_side == "BUY" and (_cur_sl <= 0 or _step_sl > _cur_sl + 0.80) and _step_sl < curr_p - max(1.20, spread * 2.0))
+                            or (dir_side == "SELL" and (_cur_sl <= 0 or _step_sl < _cur_sl - 0.80) and _step_sl > curr_p + max(1.20, spread * 2.0))
+                        )
+                        if _sl_better:
+                            _u_sl_eng = capital_engine.get_user_capital_engine(cid, is_demo=is_demo)
+                            _upd_s = await asyncio.to_thread(_u_sl_eng.update_position_stops, deal_id=deal_id, stop_loss=_step_sl)
+                            if _upd_s and _upd_s.get("success"):
+                                sl = _step_sl
+                                tr["sl"] = _step_sl
+                                self._active_gold_sl = _step_sl
+                                logger.info(f"🛡️📈 [PROGRESSIVE WAVE TRAIL] Ratcheted {dir_side} #{deal_id} SL -> ${_step_sl:.2f} (locking {_lock_frac*100:.0f}% of +{pnl_pts:.2f} pts)")
+                except Exception as _e_apx:
+                    logger.debug(f"Apex TP evaluation note: {_e_apx}")
+
+                if is_apex_tp or is_shock_pts or is_shock_upl or is_exhaustion_harvest:
+                    harvest_tag = apex_reason_tag if is_apex_tp else ("MICRO-EXHAUSTION HARVEST" if is_exhaustion_harvest else "FLASH SHOCK HARVEST")
                     logger.info(
-                        f"⚡ [{harvest_tag}] Gold trade {deal_id} peak ({current_peak_pts:.2f} pts / ${current_peak:.2f}) "
-                        f"pulled back to ({pnl_pts:.2f} pts / ${upl:.2f}). Executing protective early harvest!"
+                        f"💰⚡ [{harvest_tag}] Gold {dir_side} #{deal_id} harvested @ ${curr_p:.2f} | "
+                        f"Locked +{pnl_pts:.2f} pts (${upl:+.2f}) from {current_peak_pts:.2f} pts (${current_peak:+.2f}) peak!"
                     )
                     try:
                         if cid:
@@ -2515,6 +2670,19 @@ class QuantGoldExecutionEngine:
                             await asyncio.to_thread(u_eng.close_position, deal_id=deal_id)
                         if hasattr(db, "update_capital_auto_trade_close"):
                             db.update_capital_auto_trade_close(deal_id, exit_price=curr_p, pnl=upl)
+
+                        self._last_apex_harvest = {
+                            "dir": dir_side,
+                            "exit_price": curr_p,
+                            "peak_price": (entry_p + current_peak_pts) if dir_side == "BUY" else (entry_p - current_peak_pts),
+                            "ts": time.time(),
+                        }
+                        if apex_flip_dir in ("BUY", "SELL"):
+                            self._apex_armed_flip = (apex_flip_dir, time.time())
+                            self._pending_reversal_action = apex_flip_dir
+                            self._pending_reversal_ts = time.time()
+                            self._last_flip_exec_ts = time.time()
+                            logger.info(f"🎯🔄 [INSTANT BI-DIRECTIONAL FLIP ARMED] {dir_side} profit banked -> Next tick strikes {apex_flip_dir} from ${curr_p:.2f}!")
                         
                         card_stage = "SCALP" if (current_peak < 6.0 and pips < 50) else "CLOSE"
                         card_shock = format_gold_tp_card(
