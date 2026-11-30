@@ -1148,6 +1148,117 @@ class QuantGoldExecutionEngine:
         else:
             dominant_bias = "BUY" if k_vel >= 0 else "SELL"
 
+        # SNIPER_MICRO_TIMING_V6_1: Real-Time Tick Velocity + M1/M5 Anti-Falling-Knife & Top/Bottom Sniper
+        _now_tk = time.time()
+        _tape = getattr(self, "_tick_tape", None)
+        if _tape is None:
+            self._tick_tape = []
+            _tape = self._tick_tape
+        _tape.append((_now_tk, float(curr_p)))
+        if len(_tape) > 240:
+            del _tape[:-180]
+
+        def _tk_vel(sec_back: float) -> float:
+            _cut = _now_tk - sec_back
+            for _ts_i, _px_i in reversed(_tape):
+                if _ts_i <= _cut:
+                    return float(curr_p) - _px_i
+            return float(curr_p) - _tape[0][1] if _tape else 0.0
+
+        _v15 = _tk_vel(15.0)
+        _v45 = _tk_vel(45.0)
+        _v90 = _tk_vel(90.0)
+        _has_tape_30s = (_now_tk - _tape[0][0]) >= 20.0 if _tape else False
+
+        _m1_o = _m1_h = _m1_l = _m1_c = float(curr_p)
+        _m5_o = _m5_h = _m5_l = _m5_c = float(curr_p)
+        _m5_hi12 = float(curr_p) + 5.0
+        _m5_lo12 = float(curr_p) - 5.0
+        _m1_uw = _m1_lw = 0.0
+        try:
+            _d1 = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)("M1")
+            if _d1 is not None and len(_d1) >= 2:
+                _m1_o = float(_d1["open"].iloc[-1])
+                _m1_h = float(_d1["high"].iloc[-1])
+                _m1_l = float(_d1["low"].iloc[-1])
+                _m1_c = float(_d1["close"].iloc[-1])
+                _r1 = max(0.10, _m1_h - _m1_l)
+                _m1_uw = max(0.0, _m1_h - max(_m1_o, _m1_c)) / _r1
+                _m1_lw = max(0.0, min(_m1_o, _m1_c) - _m1_l) / _r1
+            _d5 = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)("M5")
+            if _d5 is not None and len(_d5) >= 4:
+                _m5_o = float(_d5["open"].iloc[-1])
+                _m5_h = float(_d5["high"].iloc[-1])
+                _m5_l = float(_d5["low"].iloc[-1])
+                _m5_c = float(_d5["close"].iloc[-1])
+                _win5 = _d5.iloc[-12:] if len(_d5) >= 12 else _d5
+                _m5_hi12 = float(_win5["high"].max())
+                _m5_lo12 = float(_win5["low"].min())
+        except Exception:
+            pass
+
+        _m1_delta = float(curr_p) - _m1_o
+        _m5_delta = float(curr_p) - _m5_o
+        _m5_span = max(0.50, _m5_hi12 - _m5_lo12)
+        _rng_pos = (float(curr_p) - _m5_lo12) / _m5_span
+
+        _micro_bull_ok = (_m1_delta >= 0.08 and _v15 >= -0.05 and (_v45 >= 0.10 or not _has_tape_30s)) or (_m1_lw >= 0.42 and _m1_delta >= -0.05 and _v15 >= 0.12)
+        _micro_bear_ok = (_m1_delta <= -0.08 and _v15 <= 0.05 and (_v45 <= -0.10 or not _has_tape_30s)) or (_m1_uw >= 0.42 and _m1_delta <= 0.05 and _v15 <= -0.12)
+        _actively_falling = (_m1_delta <= -0.18 and _v15 <= -0.08) or (_has_tape_30s and _v45 <= -0.45 and _v15 <= 0.05) or (_m5_delta <= -0.85 and _m1_delta < 0.10)
+        _actively_rising = (_m1_delta >= 0.18 and _v15 >= 0.08) or (_has_tape_30s and _v45 >= 0.45 and _v15 >= -0.05) or (_m5_delta >= 0.85 and _m1_delta > -0.10)
+
+        # 1. Catch True Bottom Bounce / Top Rejection Rollover & Aligned Thrust
+        if final_action == "HOLD":
+            if _m5_span >= 3.2 and _rng_pos <= 0.28 and _micro_bull_ok and buy_force >= 54.0 and rsi_m15 <= 58.0 and weighted_score >= -12.0:
+                final_action = "BUY"
+                win_prob = max(win_prob, 78.0 if weighted_score >= 0 else 72.0)
+                reason = f"SNIPER_BOTTOM_BOUNCE_BUY: Liquidity low ${_m5_lo12:.2f} swept & M1 hooked up (+${_m1_delta:.2f}, v45={_v45:+.2f})."
+            elif _m5_span >= 3.2 and _rng_pos >= 0.72 and _micro_bear_ok and sell_force >= 54.0 and rsi_m15 >= 42.0 and weighted_score <= 12.0:
+                final_action = "SELL"
+                win_prob = max(win_prob, 78.0 if weighted_score <= 0 else 72.0)
+                reason = f"SNIPER_TOP_ROLLOVER_SELL: Liquidity high ${_m5_hi12:.2f} rejected & M1 rolled down (${_m1_delta:+.2f}, v45={_v45:+.2f})."
+            elif dominant_bias == "BUY" and weighted_score >= 8.0 and _micro_bull_ok and _m5_delta >= 0.15 and buy_force >= 55.0 and _rng_pos <= 0.80 and rsi_m15 <= 70.0:
+                final_action = "BUY"
+                win_prob = max(win_prob, min(86.0, 68.0 + (weighted_score - 8.0) * 0.40))
+                reason = f"ALIGNED_IMPULSE_BUY: 19-TF {weighted_score:+.1f} + Live M1/M5 Thrust (+${_m1_delta:.2f})."
+            elif dominant_bias == "SELL" and weighted_score <= -8.0 and _micro_bear_ok and _m5_delta <= -0.15 and sell_force >= 55.0 and _rng_pos >= 0.20 and rsi_m15 >= 30.0:
+                final_action = "SELL"
+                win_prob = max(win_prob, min(86.0, 68.0 + (abs(weighted_score) - 8.0) * 0.40))
+                reason = f"ALIGNED_IMPULSE_SELL: 19-TF {weighted_score:+.1f} + Live M1/M5 Thrust (${_m1_delta:+.2f})."
+
+        # 2. VETO Buying a Falling Knife / Buying Ceiling & Flip if Strong Breakdown!
+        if final_action == "BUY":
+            _is_true_breakout = (float(curr_p) >= _m5_hi12 - 0.35 and _v45 >= 0.65 and _m1_delta >= 0.30 and buy_force >= 60.0)
+            if _actively_falling:
+                if _m5_span >= 3.5 and (_m5_hi12 - float(curr_p)) <= 4.80 and _m5_delta <= -0.65 and sell_force >= 57.0 and k_vel <= 0.005:
+                    final_action = "SELL"
+                    win_prob = max(74.0, min(86.0, sell_force + 14.0))
+                    reason = f"TOP_REJECTION_BREAKDOWN_SELL: Rejected ${_m5_hi12:.2f} ceiling & breaking down (M5 ${_m5_delta:+.2f}, v45={_v45:+.2f})."
+                else:
+                    final_action = "HOLD"
+                    reason = f"SNIPER_WAIT_BOTTOM_HOOK: Holding BUY while price actively falling (M1 ${_m1_delta:+.2f}, v45={_v45:+.2f}) | {reason}"
+            elif _m5_span >= 4.0 and _rng_pos >= 0.80 and not _is_true_breakout:
+                final_action = "HOLD"
+                reason = f"ANTI_CEILING_BUY_GUARD: Price ${_m1_c:.2f} in top {int(_rng_pos*100)}% near ${_m5_hi12:.2f} ceiling | {reason}"
+            elif _micro_bull_ok and dominant_bias == "BUY" and weighted_score >= 5.0 and buy_force >= 53.0:
+                win_prob = min(92.0, max(win_prob + 5.0, 68.0))
+
+        elif final_action == "SELL":
+            _is_true_breakdown = (float(curr_p) <= _m5_lo12 + 0.35 and _v45 <= -0.65 and _m1_delta <= -0.30 and sell_force >= 60.0)
+            if _actively_rising:
+                if _m5_span >= 3.5 and (float(curr_p) - _m5_lo12) <= 4.80 and _m5_delta >= 0.65 and buy_force >= 57.0 and k_vel >= -0.005:
+                    final_action = "BUY"
+                    win_prob = max(74.0, min(86.0, buy_force + 14.0))
+                    reason = f"BOTTOM_SWEEP_REVERSAL_BUY: Swept ${_m5_lo12:.2f} floor & surging up (M5 +${_m5_delta:.2f}, v45={_v45:+.2f})."
+                else:
+                    final_action = "HOLD"
+                    reason = f"SNIPER_WAIT_TOP_ROLLOVER: Holding SELL while price actively rising (M1 +${_m1_delta:.2f}, v45={_v45:+.2f}) | {reason}"
+            elif _m5_span >= 4.0 and _rng_pos <= 0.20 and not _is_true_breakdown:
+                final_action = "HOLD"
+                reason = f"ANTI_FLOOR_SELL_GUARD: Price ${_m1_c:.2f} in bottom {int(_rng_pos*100)}% near ${_m5_lo12:.2f} floor | {reason}"
+            elif _micro_bear_ok and dominant_bias == "SELL" and weighted_score <= -5.0 and sell_force >= 53.0:
+                win_prob = min(92.0, max(win_prob + 5.0, 68.0))
+
         if final_action == "BUY":
             sl_price, tp1_price, tp2_price, tp3_price = prospective_buy["sl"], prospective_buy["tp1"], prospective_buy["tp2"], prospective_buy["tp3"]
         elif final_action == "SELL":
@@ -1222,7 +1333,9 @@ class QuantGoldExecutionEngine:
                 "kalman_velocity": kalman.get("latent_velocity", 0.0),
                 "composite_hurst": hurst.get("composite", 0.50),
                 "bayesian_win_probability": math_data.get("bayesian_win_probability", 50.0),
-                "net_order_flow_force": math_data.get("net_order_flow_force", {})
+                "net_order_flow_force": math_data.get("net_order_flow_force", {}),
+                "tick_vel_15s": round(_v15, 3),
+                "m1_delta": round(_m1_delta, 3)
             },
             "tradingview_summary": {
                 "score": tv_matrix.get("score", 0.0),
@@ -1641,49 +1754,39 @@ class QuantGoldExecutionEngine:
                             }
                     else:
                         # Same Direction -> Evaluate 5-Tier Gold Fleet Pyramiding
-                        pos_count = len(active_gold_trades)
-                        tier_spec = get_gold_position_tier_spec(pos_count)
-                        tier_num = tier_spec["tier"]
-                        min_sep = max(1.50, sl_dist * 0.35)
-
-                        all_prior_protected = all(
-                            int(t.get("scale_tier", 0) or 0) >= 1
-                            or (
-                                (existing_dir == "BUY" and current_price - float(t.get("entry_price", current_price) or current_price) >= max(2.00, sl_dist * 0.35))
-                                or (existing_dir == "SELL" and float(t.get("entry_price", current_price) or current_price) - current_price >= max(2.00, sl_dist * 0.35))
-                            )
-                            for t in active_gold_trades
-                        )
-                        too_close = any(
-                            abs(current_price - float(t.get("entry_price", 0.0) or 0.0)) < min_sep
-                            for t in active_gold_trades
-                        )
-
-                        # Strict prerequisite for Tier 4 (H1 Trend) & Tier 5 (H4 Moonshot):
-                        # Enters ONLY when Pos 1, 2, 3 are in profit & Free Roll!
-                        if tier_num >= 4 and not all_prior_protected:
-                            can_pyramid = False
-                        else:
-                            can_pyramid = all_prior_protected and not too_close and (confidence >= 65.0 or abs(weighted_score) >= 25.0)
-
-                        if can_pyramid:
-                            is_pyramid = True
-                            logger.info(
-                                f"⚡ [AGILE PYRAMIDING APPROVED] {tier_spec['name']} approved in direction {action} @ ${current_price:.2f} "
-                                f"(Tranche #{tier_num}, Separation: ${min_sep:.2f}, Confidence: {confidence:.1f}%)"
-                            )
-                        else:
-                            logger.debug(
-                                f"🛡️ [PYRAMIDING HOLD] Protected={all_prior_protected}, TooClose={too_close}, Conf={confidence:.1f}%. "
-                                f"Continuing to manage existing {existing_dir} positions ({pos_count})."
-                            )
+                        # SUPER SMART ALIGNED CONVICTION PYRAMIDING (V6.1: Micro-Momentum Confirmed Add-Ons)
+                        _open_g_list = self.get_active_gold_trades_list() or []
+                        _cur_g_cnt = max(1, len(_open_g_list))
+                        _smart_sep = 1.90 if confidence >= 80.0 else (2.50 if confidence >= 70.0 else 3.20)
+                        _pyr_cd_ok = (now - float(getattr(self, '_last_pyramid_approve_ts', 0.0) or 0.0)) >= 25.0
+                        _v15_p = float(_m_sum_c.get('tick_vel_15s', 0.0) or 0.0)
+                        _m1d_p = float(_m_sum_c.get('m1_delta', 0.0) or 0.0)
+                        _mom_aligned = (action == 'BUY' and _m1d_p >= 0.05 and _v15_p >= 0.0) or (action == 'SELL' and _m1d_p <= -0.05 and _v15_p <= 0.0)
+                        _near_dup = False
+                        for _ot_g in _open_g_list:
+                            if str(_ot_g.get('direction', '')).upper() == action:
+                                _ot_ep = float(_ot_g.get('entry_price', 0.0) or 0.0)
+                                if _ot_ep > 0 and abs(_ot_ep - current_price) < _smart_sep:
+                                    _near_dup = True
+                                    break
+                        if not _open_g_list and float(self._active_gold_entry_price or 0.0) > 0:
+                            if abs(float(self._active_gold_entry_price) - current_price) < _smart_sep:
+                                _near_dup = True
+                        if _cur_g_cnt >= 5 or _near_dup or not _pyr_cd_ok or not _mom_aligned or confidence < 66.0:
                             return {
-                                "status": "MANAGING_ACTIVE_TRADE",
-                                "deal_id": self._active_gold_deal_id,
-                                "stage": self._active_gold_stage,
-                                "direction": self._active_gold_direction,
-                                "entry_price": self._active_gold_entry_price
+                                'status': 'MANAGING_ACTIVE_TRADE',
+                                'deal_id': self._active_gold_deal_id,
+                                'stage': self._active_gold_stage,
+                                'direction': self._active_gold_direction,
+                                'entry_price': self._active_gold_entry_price,
                             }
+                        self._last_pyramid_approve_ts = now
+                        is_pyramid = True
+                        _pyr_spec = get_gold_position_tier_spec(_cur_g_cnt)
+                        logger.info(
+                            f'\u26a1 [ALIGNED CONVICTION ADD-ON] {_pyr_spec["name"]} approved in {action} @ ${current_price:.2f} '
+                            f'(Layer #{_cur_g_cnt + 1}, MinSep: ${_smart_sep:.2f}, Confidence: {confidence:.1f}%)'
+                        )
 
                 active_tier = get_gold_position_tier_spec(len(active_gold_trades))
                 eff_setup_type = "QUANT_GOLD_REVERSAL_FLIP" if is_reversal_flip else (in_memory_limit_setup if in_memory_limit_setup else (active_tier["label"] if is_pyramid else "POS1_M1_M5_SCALP"))
@@ -1975,7 +2078,7 @@ class QuantGoldExecutionEngine:
                     if same_count > 0 and (time.time() - float(self._user_stack_cd.get(cid, 0.0) or 0.0)) < 20.0:
                         return {"chat_id": cid, "success": False, "reason": "Pyramiding 20s cooldown active"}
 
-                    eff_sep = 2.40 if confidence >= 84.0 else (3.60 if confidence >= 75.0 else max(4.50, min(float(min_separation or 4.50), 6.50)))
+                    eff_sep = 1.90 if confidence >= 80.0 else (2.50 if confidence >= 70.0 else 3.20)
 
                     same_net_upl = 0.0
                     for bp in broker_gold:
@@ -2022,6 +2125,8 @@ class QuantGoldExecutionEngine:
                             pass
 
                     lot_size = calculate_capital_gold_lot_size(budget=budget, current_price=current_price, confidence=confidence, leverage=500.0)
+                    if same_count >= 1 and not effective_is_demo and live_avail < 120.0:
+                        lot_size = max(0.1, round(lot_size * (0.80 if same_count <= 2 else 0.65), 1))
                     _base_sl_d = abs(current_price - float(sl)) if (sl and float(sl) > 0) else 13.0
                     _tier_num = min(5, same_count + 1)
                     _mult_map = {1: 1.50, 2: 2.50, 3: 3.50, 4: 5.00, 5: 5.00}
@@ -2583,7 +2688,7 @@ class QuantGoldExecutionEngine:
 
                     _pb_pts = max(0.0, current_peak_pts - pnl_pts)
                     _ret_r = (pnl_pts / current_peak_pts) if current_peak_pts > 0 else 1.0
-                    _net_ok = (pnl_pts >= max(1.85, spread * 2.6)) and (upl >= max(0.90, spread * 1.5))
+                    _net_ok = (pnl_pts >= max(1.40, spread * 2.2)) and (upl >= max(0.65, spread * 1.3))
 
                     if _is_surging and _ret_r >= 0.72:
                         is_exhaustion_harvest = False
@@ -2620,7 +2725,7 @@ class QuantGoldExecutionEngine:
                             is_apex_tp = True
                             apex_flip_dir = "SELL" if dir_side == "BUY" else "BUY"
                             apex_reason_tag = f"APEX TP + INSTANT {apex_flip_dir} FLIP"
-                        elif current_peak_pts >= 2.40 and _climax_turn and _pb_pts >= max(0.32, current_peak_pts * 0.09):
+                        elif current_peak_pts >= 1.65 and _climax_turn and _pb_pts >= max(0.22, current_peak_pts * 0.08):
                             is_apex_tp = True
                             if _flip_ready:
                                 apex_flip_dir = "SELL" if dir_side == "BUY" else "BUY"
@@ -2678,11 +2783,24 @@ class QuantGoldExecutionEngine:
                             "ts": time.time(),
                         }
                         if apex_flip_dir in ("BUY", "SELL"):
-                            self._apex_armed_flip = (apex_flip_dir, time.time())
-                            self._pending_reversal_action = apex_flip_dir
-                            self._pending_reversal_ts = time.time()
-                            self._last_flip_exec_ts = time.time()
-                            logger.info(f"🎯🔄 [INSTANT BI-DIRECTIONAL FLIP ARMED] {dir_side} profit banked -> Next tick strikes {apex_flip_dir} from ${curr_p:.2f}!")
+                            _rem_trades = [
+                                _rt for _rt in (self.get_active_gold_trades_list() or [])
+                                if str(_rt.get("deal_id", "")) != str(deal_id) and str(_rt.get("direction", "")).upper() == dir_side
+                            ]
+                            _rem_min_pts = 0.0
+                            for _rt in _rem_trades:
+                                _rep = float(_rt.get("entry_price", 0.0) or 0.0)
+                                if _rep > 0:
+                                    _rpts = (curr_p - _rep) if dir_side == "BUY" else (_rep - curr_p)
+                                    _rem_min_pts = min(_rem_min_pts, _rpts)
+                            if not _rem_trades or _rem_min_pts >= -1.20:
+                                self._apex_armed_flip = (apex_flip_dir, time.time())
+                                self._pending_reversal_action = apex_flip_dir
+                                self._pending_reversal_ts = time.time()
+                                self._last_flip_exec_ts = time.time()
+                                logger.info(f"🎯🔄 [INSTANT BI-DIRECTIONAL FLIP ARMED] {dir_side} profit banked -> Next tick strikes {apex_flip_dir} from ${curr_p:.2f}!")
+                            else:
+                                logger.info(f"💰 [LAYER APEX HARVESTED] Banked layer #{deal_id} profit cleanly while keeping older {dir_side} layer active!")
                         
                         card_stage = "SCALP" if (current_peak < 6.0 and pips < 50) else "CLOSE"
                         card_shock = format_gold_tp_card(

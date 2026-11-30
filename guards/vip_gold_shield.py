@@ -29,9 +29,9 @@ class ShieldVerdict:
 
 
 class VIPGoldExecutionShield:
-    # SUPER_SMART_SHIELD_V6
+    # SUPER_SMART_SHIELD_V6_1
     def __init__(self):
-        self.base_min_clarity_prob = float(os.getenv("GOLD_MIN_CLARITY_PROB", "0.60"))
+        self.base_min_clarity_prob = float(os.getenv("GOLD_MIN_CLARITY_PROB", "0.65"))
         self.transition_min_clarity_prob = float(os.getenv("GOLD_TRANSITION_CLARITY_PROB", "0.65"))
         self.catalyst_strike_clarity_prob = float(os.getenv("GOLD_CATALYST_STRIKE_PROB", "0.72"))
         self.min_rr_ratio = min(1.35, float(os.getenv("GOLD_MIN_RR", "1.30")))
