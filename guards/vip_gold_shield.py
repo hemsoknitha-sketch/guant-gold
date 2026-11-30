@@ -29,11 +29,11 @@ class ShieldVerdict:
 
 
 class VIPGoldExecutionShield:
-    # SUPER_SMART_SHIELD_V4
+    # SUPER_SMART_SHIELD_V6
     def __init__(self):
-        self.base_min_clarity_prob = float(os.getenv("GOLD_MIN_CLARITY_PROB", "0.65"))
-        self.transition_min_clarity_prob = float(os.getenv("GOLD_TRANSITION_CLARITY_PROB", "0.70"))
-        self.catalyst_strike_clarity_prob = float(os.getenv("GOLD_CATALYST_STRIKE_PROB", "0.74"))
+        self.base_min_clarity_prob = float(os.getenv("GOLD_MIN_CLARITY_PROB", "0.60"))
+        self.transition_min_clarity_prob = float(os.getenv("GOLD_TRANSITION_CLARITY_PROB", "0.65"))
+        self.catalyst_strike_clarity_prob = float(os.getenv("GOLD_CATALYST_STRIKE_PROB", "0.72"))
         self.min_rr_ratio = min(1.35, float(os.getenv("GOLD_MIN_RR", "1.30")))
         self._news_cache: Tuple[float, bool, str, str] = (0.0, False, "", "NONE")
         self._emergency_cache: Tuple[float, bool, str] = (0.0, False, "")
@@ -131,7 +131,7 @@ class VIPGoldExecutionShield:
         now_utc = now_utc or datetime.now(timezone.utc)
         spread = round(max(0.0, offer - bid), 4)
         ratio = round(spread / atr_m15, 4) if atr_m15 > 0 else 0.0
-        prob = win_prob_pct / 100.0 if win_prob_pct > 1.0 else win_prob_pct
+        prob = round((win_prob_pct / 100.0 if win_prob_pct > 1.0 else win_prob_pct) + 1e-6, 4)
 
         mkt = get_gold_market_state(now_utc)
         if not mkt.is_open:
@@ -206,10 +206,10 @@ class VIPGoldExecutionShield:
                 )
 
         if mkt.is_session_transition:
-            if prob < self.transition_min_clarity_prob:
+            if round(prob, 2) < round(self.transition_min_clarity_prob, 2):
                 return ShieldVerdict(
                     approved=False,
-                    reason=f"SESSION_TRANSITION_UNCERTAINTY:{mkt.transition_label}({prob:.0%}<{self.transition_min_clarity_prob:.0%})",
+                    reason=f"SESSION_TRANSITION_UNCERTAINTY:{mkt.transition_label}({prob*100:.1f}%<{self.transition_min_clarity_prob*100:.0f}%)",
                     order_mode="BLOCKED",
                     risk_multiplier=0.0,
                     live_spread_usd=spread,
@@ -229,10 +229,10 @@ class VIPGoldExecutionShield:
         if rr_ratio > 0 and rr_ratio < self.min_rr_ratio and prob < 0.82:
             return ShieldVerdict(False, f"UNCERTAIN_RR({rr_ratio:.2f}<{self.min_rr_ratio:.2f})", "BLOCKED", 0.0, spread, ratio, 1.0)
 
-        if prob < self.base_min_clarity_prob:
+        if round(prob, 2) < round(self.base_min_clarity_prob, 2):
             return ShieldVerdict(
                 approved=False,
-                reason=f"LOW_SIGNAL_CLARITY({prob:.0%}<{self.base_min_clarity_prob:.0%})",
+                reason=f"LOW_SIGNAL_CLARITY({prob*100:.1f}%<{self.base_min_clarity_prob*100:.0f}%)",
                 order_mode="BLOCKED",
                 risk_multiplier=0.0,
                 live_spread_usd=spread,
