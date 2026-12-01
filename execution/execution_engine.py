@@ -1885,6 +1885,46 @@ class QuantGoldExecutionEngine:
                 logger.info(f"🥇 [QUANT GOLD EXECUTION] Signal Triggered: {action} @ ${signal_data['current_price']:.2f} (Confidence: {confidence:.1f}%, Reversal={is_reversal_flip}, Pyramid={is_pyramid}, Setup={eff_setup_type})")
 
                 # High-Throughput Concurrent Fan-Out Dispatch & Broadcast
+                # [V13.0 MTF SWING HIGH/LOW GUARD: M5 -> M15/M30/H1/D1]
+                try:
+                    _tfs_check = ["M15", "M30", "H1", "D1"]
+                    _swing_highs = []
+                    _swing_lows = []
+                    for _tf_name in _tfs_check:
+                        _df_tf = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)(_tf_name)
+                        if _df_tf is not None and len(_df_tf) >= 6:
+                            _lookback = 12 if _tf_name in ("M15", "M30") else 8
+                            _sub_df = _df_tf.iloc[-_lookback:]
+                            _swing_highs.append((_tf_name, float(_sub_df["high"].max())))
+                            _swing_lows.append((_tf_name, float(_sub_df["low"].min())))
+
+                    _df_m5 = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)("M5")
+                    if _df_m5 is not None and len(_df_m5) >= 3:
+                        _m5_o3 = float(_df_m5["open"].iloc[-3])
+                        _m5_c1 = float(_df_m5["close"].iloc[-1])
+                        _m5_chase = (_m5_c1 - _m5_o3) if action == "BUY" else (_m5_o3 - _m5_c1)
+                        if _m5_chase > 3.60 and not is_reversal:
+                            logger.warning(f"[V13 M5 ANTI-CHASE VETO] Blocked {action} @ ${current_price:.2f}: M5 ran +{_m5_chase:.2f} pts")
+                            return {"success": False, "reason": f"V13 M5 Anti-Chase (+{_m5_chase:.2f} pts)"}
+
+                    if action == "SELL" and _swing_lows and not is_reversal:
+                        for _tf_n, _s_low in _swing_lows:
+                            _dist_low = current_price - _s_low
+                            _min_buf = 2.10 if _tf_n in ("M15", "M30") else 2.80
+                            if 0.0 <= _dist_low < _min_buf:
+                                logger.warning(f"[V13 MTF SWING GUARD] Blocked SELL @ ${current_price:.2f}: Near {_tf_n} Swing Low ${_s_low:.2f}")
+                                return {"success": False, "reason": f"V13 Near {_tf_n} Swing Low (${_s_low:.2f})"}
+
+                    if action == "BUY" and _swing_highs and not is_reversal:
+                        for _tf_n, _s_high in _swing_highs:
+                            _dist_high = _s_high - current_price
+                            _min_buf = 2.10 if _tf_n in ("M15", "M30") else 2.80
+                            if 0.0 <= _dist_high < _min_buf:
+                                logger.warning(f"[V13 MTF SWING GUARD] Blocked BUY @ ${current_price:.2f}: Near {_tf_n} Swing High ${_s_high:.2f}")
+                                return {"success": False, "reason": f"V13 Near {_tf_n} Swing High (${_s_high:.2f})"}
+                except Exception as _e_v13_g:
+                    logger.debug(f"V13 MTF Guard note: {_e_v13_g}")
+
                 fleet_res = await self.dispatch_gold_signal_to_fleet(
                     action=action,
                     current_price=signal_data["current_price"],
@@ -2215,6 +2255,10 @@ class QuantGoldExecutionEngine:
                             if ot_entry > 0 and abs(ot_entry - current_price) < eff_sep:
                                 return {"chat_id": cid, "success": False, "reason": f"Within ${eff_sep:.2f} DB spacing of ${ot_entry:.2f}"}
 
+                    if same_count >= 1 and same_net_upl < (1.25 * same_count):
+                        logger.info(f"[V13 NO-LOSS PYRAMID VETO] User {cid} holds {same_count} {action} UPL=${same_net_upl:+.2f}. Blocking add-on!")
+                        return {"chat_id": cid, "success": False, "reason": "V13 Pyramid requires profitable existing position"}
+
                     if False and same_count >= 3:  # PYRAMID_TIER45_EXEC_V8
                         return {"chat_id": cid, "success": False, "reason": "Tier 4-5 requires net positive UPL or >=85% conviction"}
 
@@ -2240,7 +2284,7 @@ class QuantGoldExecutionEngine:
                             lot_size = 0.1 if live_avail < 180.0 else max(0.1, round(lot_size * 0.50, 1))
                         elif live_avail < 120.0:
                             lot_size = max(0.1, round(lot_size * 0.70, 1))
-                    _base_sl_d = abs(current_price - float(sl)) if (sl and float(sl) > 0) else 13.0
+                    _base_sl_d = min(8.50, abs(current_price - float(sl))) if (sl and float(sl) > 0) else 7.50
                     _tier_num = min(5, same_count + 1)
                     _sig_obj = next((v for v in locals().values() if isinstance(v, dict) and "engine_source" in v), {}); _eng_src = str(_sig_obj.get("engine_source", "CONFLUENCE"))
                     if "ENGINE1_SCALP" in _eng_src and _tier_num <= 2:
@@ -2797,6 +2841,30 @@ class QuantGoldExecutionEngine:
                                     is_exhaustion_harvest = True
                         except Exception as e_exh:
                             logger.debug(f"Exhaustion check note: {e_exh}")
+
+                # [V13.0 EARLY INVALIDATION CUT (-2.20 PTS)]
+                if not is_manual_trade and pnl_pts <= -2.20 and cid:
+                    try:
+                        _sig_ec = self.get_cached_gold_signal() or {}
+                        _ms_ec = _sig_ec.get("math_summary", {})
+                        _kv_ec = float(_ms_ec.get("kalman_velocity", 0.0) or 0.0)
+                        _nof_ec = _ms_ec.get("net_order_flow_force", {})
+                        _bf_ec = float(_nof_ec.get("buy_force_pct", 50.0) or 50.0)
+                        _sf_ec = float(_nof_ec.get("sell_force_pct", 50.0) or 50.0)
+                        _opp_force = (_sf_ec >= 56.0 and _kv_ec <= -0.012) if dir_side == "BUY" else (_bf_ec >= 56.0 and _kv_ec >= 0.012)
+                        _hard_cut = (pnl_pts <= -4.20)
+                        if _opp_force or _hard_cut:
+                            _cut_tag = "V13_HARD_SL_CAP" if _hard_cut else "V13_EARLY_INVALIDATION_CUT"
+                            logger.warning(f"[{_cut_tag}] Cutting wrong-way {dir_side} #{deal_id} @ ${curr_p:.2f} (Loss: {pnl_pts:+.2f} pts / ${upl:+.2f})")
+                            _ec_eng = capital_engine.get_user_capital_engine(int(cid), is_demo=bool(is_demo))
+                            if _ec_eng:
+                                await asyncio.to_thread(_ec_eng.close_position, deal_id=str(deal_id))
+                            if hasattr(db, "update_capital_auto_trade_close"):
+                                db.update_capital_auto_trade_close(str(deal_id), exit_price=curr_p, pnl=upl)
+                            self._clear_active_trade(deal_id, cooldown=35.0, direction=dir_side)
+                            continue
+                    except Exception as _e_ec:
+                        logger.debug(f"V13 Early cut check note: {_e_ec}")
 
                 # APEX_HARVEST_FLIP_V5: Instant Top/Bottom TP & Bi-Directional Flip Engine
                 is_apex_tp = False
