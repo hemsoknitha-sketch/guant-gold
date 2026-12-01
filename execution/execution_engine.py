@@ -2668,65 +2668,46 @@ class QuantGoldExecutionEngine:
                                         break
                         if matched_bp:
                             continue
-                        logger.info(f"🏛️ [BROKER SYNC] Gold trade {deal_id} was closed on Capital.com broker for user {cid}.")
-                    try:
-                        if not hasattr(self, "_self_trained_deals"):
-                            self._self_trained_deals = set()
-                        if str(deal_id) in self._self_trained_deals:
-                            raise StopIteration()
-                        self._self_trained_deals.add(str(deal_id))
-                        from realtime_self_trainer import get_realtime_self_trainer
-                        _ep_s = float(tr.get("entry_price") or 0.0)
-                        _dir_s = str(tr.get("direction") or "BUY").upper()
-                        _xp_s = float(locals().get("curr_p") or _ep_s)
-                        _pk_s = float(self._trade_peak_pts.get(str(deal_id), 0.0) if hasattr(self, "_trade_peak_pts") else 0.0)
-                        if _ep_s > 0:
-                            _lrn_s = get_realtime_self_trainer().record_trade_outcome(
-                                deal_id=deal_id,
-                                direction=_dir_s,
-                                entry_price=_ep_s,
-                                exit_price=_xp_s,
-                                peak_pts=_pk_s,
-                                setup=str(tr.get("setup") or "BROKER_SYNC_EXIT"),
-                                close_reason="SL_OR_BE_EXIT",
-                            )
-                            logger.info(f"🧠 [IMMEDIATE SELF-TRAINING] {_lrn_s['lesson']} (Peak was +{_pk_s:.2f} pts)")
-                    except Exception:
-                        pass
-                        if hasattr(db, "update_capital_auto_trade_close"):
-                            db.update_capital_auto_trade_close(deal_id, exit_price=curr_p, pnl=upl)
+                        # Double-check live broker open positions directly before marking closed
+                        _still_open_on_broker = False
                         try:
-                            from realtime_self_trainer import get_realtime_self_trainer
-                            _lrn = get_realtime_self_trainer().record_trade_outcome(
-                                deal_id=deal_id,
-                                direction=dir_side,
-                                entry_price=entry_p,
-                                exit_price=curr_p,
-                                peak_pts=current_peak_pts,
-                                setup=str(tr.get("setup") or "APEX_HARVEST"),
-                                close_reason=harvest_tag,
-                            )
-                            logger.info(f"🧠 [IMMEDIATE SELF-TRAINING] {_lrn['lesson']} (PnL: {_lrn['pnl_pts']:+.2f} pts)")
+                            _direct_eng = capital_engine.get_user_capital_engine(int(cid), is_demo=bool(is_demo))
+                            if _direct_eng:
+                                _direct_pos = await asyncio.to_thread(_direct_eng.get_open_positions) or []
+                                for _dp in _direct_pos:
+                                    _ps = _dp.get("position", _dp) if isinstance(_dp, dict) else {}
+                                    _did = str(_ps.get("dealId") or _ps.get("deal_id") or "")
+                                    _dref = str(_ps.get("dealReference") or "")
+                                    if str(deal_id) in (_did, _dref):
+                                        _still_open_on_broker = True
+                                        break
                         except Exception:
-                            pass
-                        
-                        if upl > 0 or pips > 0 or scale_tier >= 1:
-                            key_close = f"{deal_id}:CLOSED"
-                            if key_close not in self._notified_milestones:
-                                self._notified_milestones.add(key_close)
-                                card_close_win = format_gold_tp_card(
-                                    stage="CLOSE",
-                                    pips=max(pips, 73 if scale_tier >= 1 else 10),
-                                    direction=dir_side,
-                                    entry_price=entry_p
-                                )
-                                markup = get_gold_signal_reply_markup()
-                                await self.broadcast_to_vip_users(card_close_win, app=app, reply_markup=markup)
-                            self._clear_active_trade(deal_id, cooldown=20.0, direction=dir_side)
-                        else:
-                            logger.info(f"Gold trade {deal_id} closed at loss (${upl:.2f}). VIP alert suppressed as per Fiduciary Profit-Only policy.")
-                            self._clear_active_trade(deal_id, cooldown=45.0, direction=dir_side)
-                        continue
+                            _still_open_on_broker = True  # Fail-safe: never drop a live position on API hiccup
+
+                        if not _still_open_on_broker:
+                            logger.info(f"🏛️ [BROKER SYNC] Gold trade {deal_id} confirmed closed on Capital.com broker for user {cid}.")
+                            if hasattr(db, "update_capital_auto_trade_close"):
+                                try:
+                                    db.update_capital_auto_trade_close(str(deal_id), exit_price=curr_p, pnl=upl)
+                                except Exception:
+                                    pass
+                            if upl > 0 or pips > 0 or scale_tier >= 1:
+                                key_close = f"{deal_id}:CLOSED"
+                                if key_close not in self._notified_milestones:
+                                    self._notified_milestones.add(key_close)
+                                    card_close_win = format_gold_tp_card(
+                                        stage="CLOSE",
+                                        pips=max(pips, 10),
+                                        direction=dir_side,
+                                        entry_price=entry_p
+                                    )
+                                    markup = get_gold_signal_reply_markup()
+                                    await self.broadcast_to_vip_users(card_close_win, app=app, reply_markup=markup)
+                                self._clear_active_trade(deal_id, cooldown=20.0, direction=dir_side)
+                            else:
+                                logger.info(f"Gold trade {deal_id} closed at loss (${upl:.2f}). VIP alert suppressed as per Fiduciary Profit-Only policy.")
+                                self._clear_active_trade(deal_id, cooldown=45.0, direction=dir_side)
+                            continue
 
                 # Step 2: Entry price sanity & price jump anomaly guard
                 if entry_p < 3500.0 or entry_p > 6000.0:
