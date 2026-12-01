@@ -1259,6 +1259,73 @@ class QuantGoldExecutionEngine:
             elif _micro_bear_ok and dominant_bias == "SELL" and weighted_score <= -5.0 and sell_force >= 53.0:
                 win_prob = min(92.0, max(win_prob + 5.0, 68.0))
 
+        # DUAL_ENGINE_POLE_V7: Cross-Engine Handshake (Engine 1 M5-M15 Poles <-> Engine 2 M15-Monthly Macro)
+        _dual_ctx = {}
+        _engine_source = "CONFLUENCE"
+        try:
+            from multi_tf_pole_engine import evaluate_dual_engine_pole_matrix
+            _dual_ctx = evaluate_dual_engine_pole_matrix(
+                curr_p=curr_p,
+                mtf_data=mtf_data,
+                mtf_engine=self.mtf_engine,
+                weighted_score=weighted_score,
+                kalman_vel=k_vel,
+                buy_force=buy_force,
+                sell_force=sell_force,
+            )
+            _m_reg = _dual_ctx.get("macro_regime", "NEUTRAL_RANGE")
+            _m_dir = _dual_ctx.get("macro_dir", "HOLD")
+            _m_app = bool(_dual_ctx.get("macro_approved", False))
+            _m_cnf = float(_dual_ctx.get("macro_conf", 0.0) or 0.0)
+            _s_dir = _dual_ctx.get("scalp_bias", "HOLD")
+            _s_cnf = float(_dual_ctx.get("scalp_conf", 0.0) or 0.0)
+            _s_note = _dual_ctx.get("scalp_note", "")
+            _at_top = bool(_dual_ctx.get("at_top_pole", False))
+            _at_bot = bool(_dual_ctx.get("at_bottom_pole", False))
+            _ceil_p = float(_dual_ctx.get("nearest_ceiling", curr_p + 15.0))
+            _flr_p = float(_dual_ctx.get("nearest_floor", curr_p - 15.0))
+
+            # Step 1: Engine 1 & Engine 2 Propose Clear Opportunities when HOLD
+            if final_action == "HOLD":
+                if _m_app and _m_dir in ("BUY", "SELL"):
+                    final_action = _m_dir
+                    win_prob = max(win_prob, _m_cnf)
+                    _engine_source = "ENGINE2_MACRO_M15_MN1"
+                    reason = f"[ENGINE-2 MACRO {_m_reg}] {_m_dir} aligned M15->Monthly (Norm={_dual_ctx.get('macro_norm')}%, Floor=${_flr_p:.2f}, Ceil=${_ceil_p:.2f})"
+                elif _s_dir in ("BUY", "SELL"):
+                    final_action = _s_dir
+                    win_prob = max(win_prob, _s_cnf)
+                    _engine_source = "ENGINE1_SCALP_M5_M15"
+                    reason = f"[ENGINE-1 SCALP] {_s_note}"
+
+            # Step 2: Cross-Engine Veto — Never BUY into Top Pole / Macro Waterfall; Never SELL into Bottom Pole / Macro Surge
+            if final_action == "BUY":
+                if _at_top:
+                    final_action = "HOLD"
+                    reason = f"[DUAL-ENGINE VETO] Blocked BUY at Top Pole (Ceil=${_ceil_p:.2f}, Dist=${_dual_ctx.get('dist_to_ceiling')}m)"
+                elif _m_reg in ("MACRO_DOWNTREND", "HEAVY_BEAR_PRESSURE") and not _at_bot:
+                    final_action = "HOLD"
+                    reason = f"[DUAL-ENGINE VETO] Blocked mid-range BUY during {_m_reg} (Floor=${_flr_p:.2f} not reached)"
+                else:
+                    if _engine_source == "CONFLUENCE":
+                        _engine_source = "ENGINE2_MACRO_M15_MN1" if _m_dir == "BUY" else "ENGINE1_SCALP_M5_M15"
+                    if _m_dir == "BUY" and _s_dir == "BUY":
+                        win_prob = min(94.0, win_prob + 6.0)
+            elif final_action == "SELL":
+                if _at_bot:
+                    final_action = "HOLD"
+                    reason = f"[DUAL-ENGINE VETO] Blocked SELL at Bottom Pole (Floor=${_flr_p:.2f}, Dist=${_dual_ctx.get('dist_to_floor')}m)"
+                elif _m_reg in ("MACRO_UPTREND", "HEAVY_BULL_PRESSURE") and not _at_top:
+                    final_action = "HOLD"
+                    reason = f"[DUAL-ENGINE VETO] Blocked mid-range SELL during {_m_reg} (Ceil=${_ceil_p:.2f} not reached)"
+                else:
+                    if _engine_source == "CONFLUENCE":
+                        _engine_source = "ENGINE2_MACRO_M15_MN1" if _m_dir == "SELL" else "ENGINE1_SCALP_M5_M15"
+                    if _m_dir == "SELL" and _s_dir == "SELL":
+                        win_prob = min(94.0, win_prob + 6.0)
+        except Exception as _de_err:
+            logger.debug(f"Dual-engine pole matrix note: {_de_err}")
+
         if final_action == "BUY":
             sl_price, tp1_price, tp2_price, tp3_price = prospective_buy["sl"], prospective_buy["tp1"], prospective_buy["tp2"], prospective_buy["tp3"]
         elif final_action == "SELL":
@@ -1305,6 +1372,8 @@ class QuantGoldExecutionEngine:
                 logger.debug(f"VIP Gold Shield signal gate note: {_sh_err}")
         res = {
             "timestamp": time.time(),
+            "engine_source": _engine_source,
+            "dual_engine": _dual_ctx,
             "asset": "GOLD",
             "current_price": round(curr_p, 2),
             "bid": round(bid, 2),
@@ -2129,11 +2198,13 @@ class QuantGoldExecutionEngine:
                         lot_size = max(0.1, round(lot_size * (0.80 if same_count <= 2 else 0.65), 1))
                     _base_sl_d = abs(current_price - float(sl)) if (sl and float(sl) > 0) else 13.0
                     _tier_num = min(5, same_count + 1)
-                    _mult_map = {1: 1.50, 2: 2.50, 3: 3.50, 4: 5.00, 5: 5.00}
-                    _tier_tp = tp1 if _tier_num == 1 else (
-                        round(current_price + _base_sl_d * _mult_map[_tier_num], 2) if action == "BUY"
-                        else round(current_price - _base_sl_d * _mult_map[_tier_num], 2)
-                    )
+                    _eng_src = str(signal_data.get("engine_source", "CONFLUENCE"))
+                    if "ENGINE1_SCALP" in _eng_src and _tier_num <= 2:
+                        _scalp_pts = 4.20 if _tier_num == 1 else 6.50
+                        _tier_tp = round(current_price + _scalp_pts, 2) if action == "BUY" else round(current_price - _scalp_pts, 2)
+                    else:
+                        _mult_map = {1: 1.80, 2: 2.60, 3: 3.50, 4: 4.80, 5: 6.00}
+                        _tier_tp = round(current_price + _base_sl_d * _mult_map[_tier_num], 2) if action == "BUY" else round(current_price - _base_sl_d * _mult_map[_tier_num], 2)
 
                     self._user_stack_cd[cid] = time.time()
                     order_res = await asyncio.to_thread(
@@ -2747,15 +2818,20 @@ class QuantGoldExecutionEngine:
                     if not is_apex_tp and pnl_pts >= 3.80 and cid:
                         _lock_frac = 0.78 if pnl_pts >= 12.0 else (0.68 if pnl_pts >= 6.5 else 0.56)
                         _step_sl = round((entry_p + pnl_pts * _lock_frac) if dir_side == "BUY" else (entry_p - pnl_pts * _lock_frac), 2)
-                        _cur_sl = float(locals().get("sl") or 0.0)
-                        _sl_better = (
-                            (dir_side == "BUY" and (_cur_sl <= 0 or _step_sl > _cur_sl + 0.80) and _step_sl < curr_p - max(1.20, spread * 2.0))
-                            or (dir_side == "SELL" and (_cur_sl <= 0 or _step_sl < _cur_sl - 0.80) and _step_sl > curr_p + max(1.20, spread * 2.0))
+                        if not hasattr(self, "_wave_sl_cache"):
+                            self._wave_sl_cache = {}
+                        _prev_sl_rec = self._wave_sl_cache.get(str(deal_id), (0.0, float(tr.get("sl") or locals().get("sl") or 0.0)))
+                        _cur_sl = float(_prev_sl_rec[1] or 0.0)
+                        _sl_cd_ok = (time.time() - float(_prev_sl_rec[0] or 0.0)) >= 5.0
+                        _sl_better = _sl_cd_ok and (
+                            (dir_side == "BUY" and (_cur_sl <= 0 or _step_sl >= _cur_sl + 0.65) and _step_sl < curr_p - max(1.20, spread * 2.0))
+                            or (dir_side == "SELL" and (_cur_sl <= 0 or _step_sl <= _cur_sl - 0.65) and _step_sl > curr_p + max(1.20, spread * 2.0))
                         )
                         if _sl_better:
                             _u_sl_eng = capital_engine.get_user_capital_engine(cid, is_demo=is_demo)
                             _upd_s = await asyncio.to_thread(_u_sl_eng.update_position_stops, deal_id=deal_id, stop_loss=_step_sl)
                             if _upd_s and _upd_s.get("success"):
+                                self._wave_sl_cache[str(deal_id)] = (time.time(), _step_sl)
                                 sl = _step_sl
                                 tr["sl"] = _step_sl
                                 self._active_gold_sl = _step_sl
