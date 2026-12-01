@@ -2163,7 +2163,7 @@ class QuantGoldExecutionEngine:
                             if confidence >= 72.0 and _curr_opp_upl >= -4.50:
                                 logger.info(f"[INSTANT POLE FLIP] Closing weak opposing trade (UPL=${_curr_opp_upl:.2f}) to open {action} @ ${current_price:.2f} (Conf={confidence:.1f}%)")
                                 _flip_eng = capital_engine.get_user_capital_engine(cid, is_demo=effective_is_demo)
-                                for _op in (opp_positions if isinstance(opp_positions, list) else []):
+                                for _op in [p for p in (await asyncio.to_thread(_flip_eng.get_open_positions) or []) if str(p.get("epic","")).upper() in ("GOLD","XAUUSD") and str(p.get("direction","")).upper() != action.upper()]:
                                     _op_id = str(_op.get("deal_id") or "") if isinstance(_op, dict) else str(_op)
                                     if _op_id:
                                         await asyncio.to_thread(_flip_eng.close_position, _op_id)
