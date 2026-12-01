@@ -2198,7 +2198,7 @@ class QuantGoldExecutionEngine:
                         lot_size = max(0.1, round(lot_size * (0.80 if same_count <= 2 else 0.65), 1))
                     _base_sl_d = abs(current_price - float(sl)) if (sl and float(sl) > 0) else 13.0
                     _tier_num = min(5, same_count + 1)
-                    _eng_src = str(signal_data.get("engine_source", "CONFLUENCE"))
+                    _sig_obj = next((v for v in locals().values() if isinstance(v, dict) and "engine_source" in v), {}); _eng_src = str(_sig_obj.get("engine_source", "CONFLUENCE"))
                     if "ENGINE1_SCALP" in _eng_src and _tier_num <= 2:
                         _scalp_pts = 4.20 if _tier_num == 1 else 6.50
                         _tier_tp = round(current_price + _scalp_pts, 2) if action == "BUY" else round(current_price - _scalp_pts, 2)
