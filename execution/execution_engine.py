@@ -2841,7 +2841,7 @@ class QuantGoldExecutionEngine:
 
                     _pb_pts = max(0.0, current_peak_pts - pnl_pts)
                     _ret_r = (pnl_pts / current_peak_pts) if current_peak_pts > 0 else 1.0
-                    _net_ok = (pnl_pts >= max(1.40, spread * 2.2)) and (upl >= max(0.65, spread * 1.3))
+                    _net_ok = (pnl_pts >= max(1.15, spread * 1.8)) and (upl >= max(0.55, spread * 1.1))
 
                     if _is_surging and _ret_r >= 0.72:
                         is_exhaustion_harvest = False
@@ -2897,7 +2897,7 @@ class QuantGoldExecutionEngine:
                             else:
                                 apex_reason_tag = "HIGH-RETENTION PEAK LOCK TP"
 
-                    if not is_apex_tp and pnl_pts >= 3.80 and cid:
+                    if not is_apex_tp and pnl_pts >= 1.35 and cid:
                         _lock_frac = 0.78 if pnl_pts >= 12.0 else (0.68 if pnl_pts >= 6.5 else 0.56)
                         _step_sl = round((entry_p + pnl_pts * _lock_frac) if dir_side == "BUY" else (entry_p - pnl_pts * _lock_frac), 2)
                         if not hasattr(self, "_wave_sl_cache"):
@@ -2906,8 +2906,8 @@ class QuantGoldExecutionEngine:
                         _cur_sl = float(_prev_sl_rec[1] or 0.0)
                         _sl_cd_ok = (time.time() - float(_prev_sl_rec[0] or 0.0)) >= 5.0
                         _sl_better = _sl_cd_ok and (
-                            (dir_side == "BUY" and (_cur_sl <= 0 or _step_sl >= _cur_sl + 0.65) and _step_sl < curr_p - max(1.20, spread * 2.0))
-                            or (dir_side == "SELL" and (_cur_sl <= 0 or _step_sl <= _cur_sl - 0.65) and _step_sl > curr_p + max(1.20, spread * 2.0))
+                            (dir_side == "BUY" and (_cur_sl <= 0 or _step_sl >= _cur_sl + 0.40) and _step_sl < curr_p - max(0.85, spread * 1.5))
+                            or (dir_side == "SELL" and (_cur_sl <= 0 or _step_sl <= _cur_sl - 0.40) and _step_sl > curr_p + max(0.85, spread * 1.5))
                         )
                         if _sl_better:
                             _u_sl_eng = capital_engine.get_user_capital_engine(cid, is_demo=is_demo)
