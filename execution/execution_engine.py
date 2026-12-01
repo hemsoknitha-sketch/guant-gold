@@ -2255,6 +2255,15 @@ class QuantGoldExecutionEngine:
                             if ot_entry > 0 and abs(ot_entry - current_price) < eff_sep:
                                 return {"chat_id": cid, "success": False, "reason": f"Within ${eff_sep:.2f} DB spacing of ${ot_entry:.2f}"}
 
+                    # [V13.1 SMALL-ACCOUNT LOT CAP] Never allow > 0.10 lot when account equity < $55.0
+                    try:
+                        _u_eq_chk = float(u_bal or 0.0)
+                        if _u_eq_chk > 0 and _u_eq_chk < 55.0 and float(user_size) > 0.10:
+                            logger.info(f"[V13.1 LOT SAFETY CAP] Capped User {cid} size {user_size} -> 0.10 lot (Equity ${_u_eq_chk:.2f} < $55)")
+                            user_size = 0.10
+                    except Exception:
+                        pass
+
                     if same_count >= 1 and same_net_upl < (1.25 * same_count):
                         logger.info(f"[V13 NO-LOSS PYRAMID VETO] User {cid} holds {same_count} {action} UPL=${same_net_upl:+.2f}. Blocking add-on!")
                         return {"chat_id": cid, "success": False, "reason": "V13 Pyramid requires profitable existing position"}
@@ -2903,7 +2912,7 @@ class QuantGoldExecutionEngine:
 
                     _pb_pts = max(0.0, current_peak_pts - pnl_pts)
                     _ret_r = (pnl_pts / current_peak_pts) if current_peak_pts > 0 else 1.0
-                    _net_ok = (pnl_pts >= max(1.15, spread * 1.8)) and (upl >= max(0.55, spread * 1.1))
+                    _net_ok = (pnl_pts >= max(1.85, spread * 2.5)) and (upl >= max(0.95, spread * 1.5))
 
                     if _is_surging and _ret_r >= 0.72:
                         is_exhaustion_harvest = False
