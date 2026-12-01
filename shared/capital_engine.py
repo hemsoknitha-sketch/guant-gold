@@ -3524,32 +3524,13 @@ def get_user_capital_engine(chat_id: int, is_demo: Optional[bool] = None) -> Cap
                     _user_engine_pool[pool_key] = engine
                     return engine
             else:
-                # Sub-account sharing master login credentials
-                # If target_acc matches Super Admin's account or is empty, reuse the Super Admin engine instance!
-                sa_acc = (
-                    (os.getenv("CAPITAL_DEMO_ACCOUNT_ID") or "329832717876539678").strip()
-                    if is_demo else
-                    (os.getenv("CAPITAL_ACCOUNT_ID") or "216890638652757188").strip()
-                )
-                if not target_acc or target_acc == sa_acc:
-                    sa_pool_key = f"{SUPER_ADMIN_ID}_{'demo' if is_demo else 'live'}"
-                    if sa_pool_key in _user_engine_pool:
-                        sa_engine = _user_engine_pool[sa_pool_key]
-                    else:
-                        sa_engine = CapitalComEngine(
-                            is_demo=is_demo,
-                            custom_chat_id=SUPER_ADMIN_ID,
-                            desired_account_id=sa_acc
-                        )
-                        _user_engine_pool[sa_pool_key] = sa_engine
-                    _user_engine_pool[pool_key] = sa_engine
-                    return sa_engine
-
-                # Distinct sub-account (e.g. @chengphol with account 331963468326458564)
+                # STRICT VAULT ISOLATION: Never fall back to Super Admin credentials for VIP users without their own API key!
                 engine = CapitalComEngine(
+                    api_key="UNAUTHENTICATED_GUEST",
+                    identifier="",
+                    password="",
                     is_demo=is_demo,
-                    custom_chat_id=chat_id,
-                    desired_account_id=target_acc
+                    custom_chat_id=chat_id
                 )
                 _user_engine_pool[pool_key] = engine
                 return engine
