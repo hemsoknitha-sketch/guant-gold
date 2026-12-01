@@ -2637,9 +2637,22 @@ class QuantGoldExecutionEngine:
 
                 # Step 1: Broker Server-Side Closure Check
                 # If THIS specific user's broker was successfully queried and this deal is not in user's broker positions, it is closed!
-                user_eng_k = (cid, is_demo)
+                user_eng_k = (int(cid), bool(is_demo))
                 if user_eng_k in successfully_audited_engs:
                     user_deals = user_broker_open_deals.get(user_eng_k, set())
+                    # Verify against live broker deals only when broker actually returned a non-empty deal set or confirmed 0 positions
+                    if not user_deals and str(deal_id).startswith("00000000-"):
+                        try:
+                            _chk_u_eng = capital_engine.get_user_capital_engine(int(cid), is_demo=bool(is_demo))
+                            _live_p_list = await asyncio.to_thread(_chk_u_eng.get_open_positions) if _chk_u_eng else None
+                            if _live_p_list is not None:
+                                user_deals = {
+                                    str((_p.get("position", _p)).get("dealId") or (_p.get("position", _p)).get("deal_id") or "")
+                                    for _p in _live_p_list
+                                }
+                                user_broker_open_deals[user_eng_k] = user_deals
+                        except Exception:
+                            pass
                     tr_open_ts = float(tr.get("open_time_ts") or tr.get("timestamp") or 0.0)
                     if tr_open_ts > 0 and (now - tr_open_ts) < 25.0:
                         continue
