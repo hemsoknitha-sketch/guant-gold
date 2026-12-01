@@ -2147,7 +2147,7 @@ class QuantGoldExecutionEngine:
                     if same_count > 0 and (time.time() - float(self._user_stack_cd.get(cid, 0.0) or 0.0)) < 20.0:
                         return {"chat_id": cid, "success": False, "reason": "Pyramiding 20s cooldown active"}
 
-                    eff_sep = 1.90 if confidence >= 80.0 else (2.50 if confidence >= 70.0 else 3.20)
+                    eff_sep = (1.55 if is_pyramid else 1.90) if confidence >= 80.0 else ((2.10 if is_pyramid else 2.50) if confidence >= 70.0 else 3.00)
 
                     same_net_upl = 0.0
                     for bp in broker_gold:
@@ -2179,7 +2179,7 @@ class QuantGoldExecutionEngine:
                             if ot_entry > 0 and abs(ot_entry - current_price) < eff_sep:
                                 return {"chat_id": cid, "success": False, "reason": f"Within ${eff_sep:.2f} DB spacing of ${ot_entry:.2f}"}
 
-                    if same_count >= 3 and same_net_upl < 0.0 and confidence < 85.0:
+                    if False and same_count >= 3:  # PYRAMID_TIER45_EXEC_V8
                         return {"chat_id": cid, "success": False, "reason": "Tier 4-5 requires net positive UPL or >=85% conviction"}
 
                     if not is_admin:
@@ -2194,8 +2194,11 @@ class QuantGoldExecutionEngine:
                             pass
 
                     lot_size = calculate_capital_gold_lot_size(budget=budget, current_price=current_price, confidence=confidence, leverage=500.0)
-                    if same_count >= 1 and not effective_is_demo and live_avail < 120.0:
-                        lot_size = max(0.1, round(lot_size * (0.80 if same_count <= 2 else 0.65), 1))
+                    if same_count >= 1 and not effective_is_demo:
+                        if same_count >= 3:
+                            lot_size = 0.1 if live_avail < 180.0 else max(0.1, round(lot_size * 0.50, 1))
+                        elif live_avail < 120.0:
+                            lot_size = max(0.1, round(lot_size * 0.70, 1))
                     _base_sl_d = abs(current_price - float(sl)) if (sl and float(sl) > 0) else 13.0
                     _tier_num = min(5, same_count + 1)
                     _sig_obj = next((v for v in locals().values() if isinstance(v, dict) and "engine_source" in v), {}); _eng_src = str(_sig_obj.get("engine_source", "CONFLUENCE"))
