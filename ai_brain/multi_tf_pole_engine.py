@@ -113,46 +113,54 @@ def evaluate_dual_engine_pole_matrix(
         macro_regime = "HEAVY_BULL_PRESSURE"
         macro_dir = "BUY"
 
-    # 2. SCALPING ENGINE (M5-M15 Pole Map anchored against H1/D1/W1/MN1 Poles)
-    # Identify nearest structural ceiling pole & floor pole across M15, H1, D1, W1, MN1
-    ceilings = [x["high"] for x in (m15, h1, h4, d1, w1, mn1) if x["high"] >= curr_p + 0.30]
-    floors = [x["low"] for x in (m15, h1, h4, d1, w1, mn1) if 0 < x["low"] <= curr_p - 0.30]
-    nearest_ceiling = min(ceilings) if ceilings else (curr_p + 15.0)
-    nearest_floor = max(floors) if floors else (curr_p - 15.0)
+    # 2. ENGINE 1: PURE M5-M15 CANDLE POLE & BUY/SELL FORCE SCALPER (ZERO M1 NOISE)
+    m5_hi, m5_lo, m5_pos = m5["high"], m5["low"], m5["pos"]
+    m15_hi, m15_lo, m15_pos = m15["high"], m15["low"], m15["pos"]
+    m5_m15_ceil = max(m5_hi, m15_hi)
+    m5_m15_floor = min(m5_lo, m15_lo)
+    m5_m15_span = max(0.50, m5_m15_ceil - m5_m15_floor)
+    m5_m15_pos = max(0.0, min(1.0, (curr_p - m5_m15_floor) / m5_m15_span))
+
+    ceilings = [x["high"] for x in (m5, m15, h1, h4, d1, w1, mn1) if x["high"] >= curr_p + 0.25]
+    floors = [x["low"] for x in (m5, m15, h1, h4, d1, w1, mn1) if 0 < x["low"] <= curr_p - 0.25]
+    nearest_ceiling = min(ceilings) if ceilings else m5_m15_ceil
+    nearest_floor = max(floors) if floors else m5_m15_floor
     dist_to_ceiling = round(nearest_ceiling - curr_p, 2)
     dist_to_floor = round(curr_p - nearest_floor, 2)
 
-    # Pole Zone Classification (Premium Top vs Discount Bottom)
+    # Clear M5-M15 Structural Pole Zones
     at_top_pole = (
-        (m15["pos"] >= 0.78 and h1["pos"] >= 0.68)
-        or dist_to_ceiling <= 2.20
-        or (w1["pos"] >= 0.88 and h1["pos"] >= 0.75)
-        or (mn1["pos"] >= 0.90 and d1["pos"] >= 0.80)
+        (m5_pos >= 0.80 and m15_pos >= 0.72)
+        or (m5_m15_pos >= 0.82 and m5_m15_span >= 2.20)
+        or dist_to_ceiling <= 1.60
     )
     at_bottom_pole = (
-        (m15["pos"] <= 0.22 and h1["pos"] <= 0.32)
-        or dist_to_floor <= 2.20
-        or (w1["pos"] <= 0.12 and h1["pos"] <= 0.25)
-        or (mn1["pos"] <= 0.10 and d1["pos"] <= 0.20)
+        (m5_pos <= 0.20 and m15_pos <= 0.28)
+        or (m5_m15_pos <= 0.18 and m5_m15_span >= 2.20)
+        or dist_to_floor <= 1.60
     )
 
     scalp_bias = "HOLD"
     scalp_conf = 0.0
-    scalp_note = "MID_RANGE_NO_POLE"
+    scalp_note = f"M5_M15_MID(pos={m5_m15_pos:.2f},BuyF={buy_force:.0f}%,SellF={sell_force:.0f}%)"
 
-    if at_bottom_pole and buy_force >= 55.0 and kalman_vel >= -0.008:
-        # Only buy bottom pole if macro isn't in an active waterfall crash, OR bottom pole is a major D1/W1/MN1 floor
-        major_floor = (dist_to_floor <= 2.50 and (abs(curr_p - d1["low"]) <= 3.0 or abs(curr_p - w1["low"]) <= 4.0))
-        if macro_regime not in ("MACRO_DOWNTREND", "HEAVY_BEAR_PRESSURE") or major_floor:
-            scalp_bias = "BUY"
-            scalp_conf = 82.0 if major_floor else 75.0
-            scalp_note = f"POLE_BOTTOM_BUY(Floor=${nearest_floor:.2f},Dist=${dist_to_floor:.2f},Macro={macro_regime})"
-    elif at_top_pole and sell_force >= 55.0 and kalman_vel <= 0.008:
-        major_ceil = (dist_to_ceiling <= 2.50 and (abs(d1["high"] - curr_p) <= 3.0 or abs(w1["high"] - curr_p) <= 4.0))
-        if macro_regime not in ("MACRO_UPTREND", "HEAVY_BULL_PRESSURE") or major_ceil:
-            scalp_bias = "SELL"
-            scalp_conf = 82.0 if major_ceil else 75.0
-            scalp_note = f"POLE_TOP_SELL(Ceil=${nearest_ceiling:.2f},Dist=${dist_to_ceiling:.2f},Macro={macro_regime})"
+    # Engine 1 Sniper Decisions strictly from M5-M15 Poles + Buy/Sell Force
+    if at_bottom_pole and buy_force >= 54.0 and kalman_vel >= -0.008:
+        scalp_bias = "BUY"
+        scalp_conf = min(90.0, 74.0 + (buy_force - 54.0) * 0.45)
+        scalp_note = f"M5_M15_POLE_BOTTOM_BUY(Floor=${m5_m15_floor:.2f},M5={m5_pos:.2f},M15={m15_pos:.2f},BuyF={buy_force:.0f}%)"
+    elif at_top_pole and sell_force >= 54.0 and kalman_vel <= 0.008:
+        scalp_bias = "SELL"
+        scalp_conf = min(90.0, 74.0 + (sell_force - 54.0) * 0.45)
+        scalp_note = f"M5_M15_POLE_TOP_SELL(Ceil=${m5_m15_ceil:.2f},M5={m5_pos:.2f},M15={m15_pos:.2f},SellF={sell_force:.0f}%)"
+    elif not at_top_pole and buy_force >= 58.0 and m5["score"] > 0 and m15["score"] >= 0 and kalman_vel >= 0.004:
+        scalp_bias = "BUY"
+        scalp_conf = min(88.0, 70.0 + (buy_force - 58.0) * 0.50)
+        scalp_note = f"M5_M15_FORCE_THRUST_BUY(BuyF={buy_force:.0f}%,M5pos={m5_pos:.2f},M15pos={m15_pos:.2f})"
+    elif not at_bottom_pole and sell_force >= 58.0 and m5["score"] < 0 and m15["score"] <= 0 and kalman_vel <= -0.004:
+        scalp_bias = "SELL"
+        scalp_conf = min(88.0, 70.0 + (sell_force - 58.0) * 0.50)
+        scalp_note = f"M5_M15_FORCE_THRUST_SELL(SellF={sell_force:.0f}%,M5pos={m5_pos:.2f},M15pos={m15_pos:.2f})"
 
     # 3. CROSS-ENGINE HANDSHAKE VERDICT (Prevents Engine 1 & Engine 2 from fighting each other)
     macro_approved = False

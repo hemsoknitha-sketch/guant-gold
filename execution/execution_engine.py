@@ -207,8 +207,8 @@ def get_gold_position_tier_spec(active_trades_count: int) -> Dict[str, Any]:
     specs = {
         1: {
             "tier": 1,
-            "label": "POS1_M1_M5_SCALP",
-            "name": "Position 1: M1-M5 Scalp Fast Harvester",
+            "label": "POS1_M5_M15_POLE_SCALP",
+            "name": "Position 1: M5-M15 Pole & Force Scalper",
             "pips_target": 20,
             "tp_r": 1.50,
             "desc": "TP1: +20 pips ($2.00) -> ជាប់ Breakeven Armor ភ្លាម (0.00R Free Roll)"
@@ -919,7 +919,7 @@ class QuantGoldExecutionEngine:
         mtf_data = self.mtf_engine.analyze_all_19_timeframes(current_price=curr_p)
 
         # 2. Mathematical Edge (Kalman, Hurst Surface, Ornstein-Uhlenbeck) (<0.006s)
-        candles_m1 = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)("M1")
+        candles_m1 = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)("M5")
         candles_m15 = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)("M15")
         candles_h1 = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)("H1")
         candles_d1 = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)("D1")
@@ -1176,7 +1176,7 @@ class QuantGoldExecutionEngine:
         _m5_lo12 = float(curr_p) - 5.0
         _m1_uw = _m1_lw = 0.0
         try:
-            _d1 = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)("M1")
+            _d1 = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)("M5")
             if _d1 is not None and len(_d1) >= 2:
                 _m1_o = float(_d1["open"].iloc[-1])
                 _m1_h = float(_d1["high"].iloc[-1])
@@ -1811,6 +1811,8 @@ class QuantGoldExecutionEngine:
                                 "current_price": round(current_price, 2),
                             }
 
+                if has_existing and not self._active_gold_deal_id and not (self.get_active_gold_trades_list() or []):
+                    has_existing = False
                 if has_existing:
                     if action != existing_dir:
                         _ent_ref = float(self._active_gold_entry_price or 0.0)
@@ -1876,7 +1878,7 @@ class QuantGoldExecutionEngine:
                         )
 
                 active_tier = get_gold_position_tier_spec(len(active_gold_trades))
-                eff_setup_type = "QUANT_GOLD_REVERSAL_FLIP" if is_reversal_flip else (in_memory_limit_setup if in_memory_limit_setup else (active_tier["label"] if is_pyramid else "POS1_M1_M5_SCALP"))
+                eff_setup_type = "QUANT_GOLD_REVERSAL_FLIP" if is_reversal_flip else (in_memory_limit_setup if in_memory_limit_setup else (active_tier["label"] if is_pyramid else "POS1_M5_M15_POLE_SCALP"))
 
                 logger.info(f"🥇 [QUANT GOLD EXECUTION] Signal Triggered: {action} @ ${signal_data['current_price']:.2f} (Confidence: {confidence:.1f}%, Reversal={is_reversal_flip}, Pyramid={is_pyramid}, Setup={eff_setup_type})")
 
@@ -2254,7 +2256,7 @@ class QuantGoldExecutionEngine:
                         self._active_gold_stage = "ACTIVE"
 
                         tier_spec = get_gold_position_tier_spec(len(open_gold_trades))
-                        tranche_label = tier_spec["label"] if is_pyramid else ("REVERSAL_FLIP" if _u_is_reversal_flip else "POS1_M1_M5_SCALP")
+                        tranche_label = tier_spec["label"] if is_pyramid else ("REVERSAL_FLIP" if _u_is_reversal_flip else "POS1_M5_M15_POLE_SCALP")
                         db.record_capital_auto_trade(
                             chat_id=cid,
                             deal_id=str(deal_id),
@@ -2460,7 +2462,7 @@ class QuantGoldExecutionEngine:
                         deal_id = real_d
 
                 entry_price = float(order_res.get("entry_price") or order_res.get("price") or curr_p)
-                tranche_label = tier_spec["label"] if is_manual_pyramid else ("REVERSAL_FLIP" if is_manual_reversal else "POS1_M1_M5_SCALP")
+                tranche_label = tier_spec["label"] if is_manual_pyramid else ("REVERSAL_FLIP" if is_manual_reversal else "POS1_M5_M15_POLE_SCALP")
                 db.record_capital_auto_trade(
                     chat_id=chat_id,
                     deal_id=str(deal_id),
@@ -2762,7 +2764,7 @@ class QuantGoldExecutionEngine:
                 if not is_manual_trade and (current_peak >= 2.50 or current_peak_pts >= 2.50) and upl >= max(1.20, spread * 1.6):
                     if (upl <= current_peak * 0.70) or (pnl_pts <= current_peak_pts * 0.70):  # Retraced >= 30% from peak
                         try:
-                            candles_m1 = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)("M1")
+                            candles_m1 = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)("M5")
                             if candles_m1 is not None and len(candles_m1) >= 2:
                                 c_last = candles_m1.iloc[-1]
                                 o_val, h_val, l_val, c_val = float(c_last['open']), float(c_last['high']), float(c_last['low']), float(c_last['close'])
@@ -2798,7 +2800,7 @@ class QuantGoldExecutionEngine:
                     _sc_l = float(_sig_l.get("confidence", 0.0) or 0.0)
 
                     _uw_l, _lw_l, _bar_rev = 0.0, 0.0, False
-                    _df_f = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)("M1")
+                    _df_f = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)("M5")
                     if _df_f is None or len(_df_f) < 2:
                         _df_f = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)("M5")
                     if _df_f is not None and len(_df_f) >= 2:
@@ -2972,7 +2974,7 @@ class QuantGoldExecutionEngine:
                     try:
                         from quant_gold_security import get_quant_gold_security_citadel
                         mtf_snap = self.mtf_engine.analyze_all_19_timeframes(current_price=curr_p)
-                        candles_m1 = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)("M1")
+                        candles_m1 = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)("M5")
                         candles_m15 = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)("M15")
                         math_snap = self.math_core.analyze_mathematical_edge(
                             current_price=curr_p,
@@ -3008,7 +3010,7 @@ class QuantGoldExecutionEngine:
                 # Check Position 1: M1 - M5 Scalp Fast Harvester (+20 pips / $2.00 move)
                 tranche_lbl = str(tr.get("tranche_id", "") or "")
                 tier_pips_target = int(get_gold_position_tier_spec(0).get("pips_target", 20))
-                is_pos1 = (tranche_lbl == "POS1_M1_M5_SCALP" or (idx == 0 and "POS" not in tranche_lbl and scale_tier == 0))
+                is_pos1 = (tranche_lbl == "POS1_M5_M15_POLE_SCALP" or (idx == 0 and "POS" not in tranche_lbl and scale_tier == 0))
                 if is_pos1 and (pnl_pts >= 2.00 or pips >= tier_pips_target) and not is_manual_trade and scale_tier == 0:
                     user_open_trades = [
                         t for t in active_trades 
@@ -3019,7 +3021,7 @@ class QuantGoldExecutionEngine:
                     # BUT if this is the ONLY open position for the user, we NEVER close it!
                     # We ratchet SL to Breakeven Armor (Entry ± 0.5x Spread), locking 0.00R Free Roll,
                     # and let the runner ride to TP2 (+100 pips) and TP3 (+300 pips)!
-                    if len(user_open_trades) > 1 and tranche_lbl == "POS1_M1_M5_SCALP":
+                    if len(user_open_trades) > 1 and tranche_lbl == "POS1_M5_M15_POLE_SCALP":
                         logger.info(f"⚡ [POS 1 SCALP HARVEST] Multi-tranche active: Gold trade {deal_id} reached +{pips} pips (+${pnl_pts:.2f}). Banking Scalp cash profit while runners continue!")
                         try:
                             if cid:
