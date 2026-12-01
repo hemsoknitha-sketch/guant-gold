@@ -2634,6 +2634,11 @@ class QuantGoldExecutionEngine:
                             continue
                         logger.info(f"🏛️ [BROKER SYNC] Gold trade {deal_id} was closed on Capital.com broker for user {cid}.")
                     try:
+                        if not hasattr(self, "_self_trained_deals"):
+                            self._self_trained_deals = set()
+                        if str(deal_id) in self._self_trained_deals:
+                            raise StopIteration()
+                        self._self_trained_deals.add(str(deal_id))
                         from realtime_self_trainer import get_realtime_self_trainer
                         _ep_s = float(tr.get("entry_price") or 0.0)
                         _dir_s = str(tr.get("direction") or "BUY").upper()
