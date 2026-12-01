@@ -2231,8 +2231,8 @@ class QuantGoldExecutionEngine:
 
                     lot_size = calculate_capital_gold_lot_size(budget=budget, current_price=current_price, confidence=confidence, leverage=500.0)
                     # VIP_LEVERAGE_20_CAP: Capital.com Gold requires ~5% margin (1:20). Cap non-admin lot_size to available cash.
-                    if not is_super_admin and not effective_is_demo and live_avail > 0:
-                        _max_vip_lots = max(0.1, round((live_avail * 0.65) / max(1.0, current_price * 0.05), 1))
+                    if int(cid) != 859271875 and not effective_is_demo and float(budget or 0) > 0:
+                        _max_vip_lots = max(0.1, round((float(budget) * 0.65) / max(1.0, current_price * 0.05), 1))
                         if lot_size > _max_vip_lots:
                             lot_size = _max_vip_lots
                     if same_count >= 1 and not effective_is_demo:
