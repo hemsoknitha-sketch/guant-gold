@@ -456,6 +456,8 @@ class QuantGoldExecutionEngine:
             is_demo = t["is_demo"]
             try:
                 u_eng = capital_engine.get_user_capital_engine(cid, is_demo=is_demo)
+                if getattr(u_eng, 'api_key', '') == 'UNAUTHENTICATED_GUEST':
+                    return 0
                 if not u_eng:
                     continue
                 positions = await asyncio.wait_for(asyncio.to_thread(u_eng.get_open_positions), timeout=3.5)
@@ -2157,8 +2159,18 @@ class QuantGoldExecutionEngine:
                             open_gold_trades = [t for t in open_gold_trades if str(t.get("direction", "")).upper() == action]
                             broker_gold = [bp for bp in broker_gold if str(bp.get("position", bp).get("direction", "")).upper() == action]
                         else:
-                            logger.info(f"🛡️ [OPPOSING SIGNAL VETO] User {cid} holds opposing trade (UPL=${opp_net_upl:+.2f}, Conf={confidence:.1f}%).")
-                            return {"chat_id": cid, "success": False, "reason": "Opposing trade held (awaiting profit harvest / high-shock flip)"}
+                            if confidence >= 72.0 and opp_upl >= -4.50:
+                                logger.info(f"[INSTANT POLE FLIP] Closing weak opposing trade (UPL=${opp_upl:.2f}) to open {action} @ ${current_price:.2f} (Conf={confidence:.1f}%)")
+                                _flip_eng = capital_engine.get_user_capital_engine(cid, is_demo=effective_is_demo)
+                                for _op in opp_positions:
+                                    _op_id = str(_op.get("deal_id") or "")
+                                    if _op_id:
+                                        await asyncio.to_thread(_flip_eng.close_position, _op_id)
+                                        if hasattr(db, "update_capital_auto_trade_close"):
+                                            db.update_capital_auto_trade_close(_op_id, exit_price=current_price, pnl=opp_upl)
+                            else:
+                                logger.info(f"🛡️ [OPPOSING SIGNAL VETO] User {cid} holds opposing trade (UPL=${opp_net_upl:+.2f}, Conf={confidence:.1f}%).")
+                                return {"chat_id": cid, "success": False, "reason": "Opposing trade held (awaiting profit harvest / high-shock flip)"}
 
                     same_count = max(len(open_gold_trades), len(broker_gold))
                     if same_count >= max_user_pos:
