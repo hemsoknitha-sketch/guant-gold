@@ -2199,7 +2199,7 @@ class QuantGoldExecutionEngine:
                                 return {"chat_id": cid, "success": False, "reason": f"Within ${eff_sep:.2f} pyramid spacing of ${bp_lvl:.2f}"}
 
                             move_fav = (current_price - bp_lvl) if action == "BUY" else (bp_lvl - current_price)
-                            if bp_id and move_fav >= 3.80:
+                            if bp_id and move_fav >= 1.40:
                                 be_sl = round(bp_lvl + 0.85, 2) if action == "BUY" else round(bp_lvl - 0.85, 2)
                                 need_be = (action == "BUY" and (bp_sl <= 0 or bp_sl < be_sl)) or (action == "SELL" and (bp_sl <= 0 or bp_sl > be_sl))
                                 if need_be:
@@ -2765,25 +2765,25 @@ class QuantGoldExecutionEngine:
                 # 4. User Manual trades are 100% EXEMPT: Allowed to run to TP1/TP2 or user manual close.
                 is_shock_pts = (
                     not is_manual_trade and
-                    current_peak_pts >= 2.50 and
+                    current_peak_pts >= 1.65 and
                     current_peak_pts <= 150.0 and
-                    pnl_pts <= (current_peak_pts * 0.55) and  # retraced >= 45%
-                    pnl_pts >= 1.20 and
-                    upl >= max(1.00, spread * 1.5)
+                    pnl_pts <= (current_peak_pts * 0.72) and  # retraced >= 28%
+                    pnl_pts >= 0.85 and
+                    upl >= max(0.75, spread * 1.2)
                 )
                 is_shock_upl = (
                     not is_manual_trade and
-                    current_peak >= 2.50 and
+                    current_peak >= 1.65 and
                     current_peak <= 150.0 and
-                    upl <= (current_peak * 0.55) and          # retraced >= 45%
-                    upl >= max(1.00, spread * 1.5)
+                    upl <= (current_peak * 0.72) and          # retraced >= 28%
+                    upl >= max(0.75, spread * 1.2)
                 )
 
                 # M1/M5 Micro-Exhaustion Peak Harvester (Invariant 104 Pillar 4):
                 # Catches sharp reversal pinbars / wicks at peak exhaustion before full 50% retrace occurs!
                 is_exhaustion_harvest = False
-                if not is_manual_trade and (current_peak >= 2.50 or current_peak_pts >= 2.50) and upl >= max(1.20, spread * 1.6):
-                    if (upl <= current_peak * 0.70) or (pnl_pts <= current_peak_pts * 0.70):  # Retraced >= 30% from peak
+                if not is_manual_trade and (current_peak >= 1.50 or current_peak_pts >= 1.50) and upl >= max(0.80, spread * 1.2):
+                    if (upl <= current_peak * 0.80) or (pnl_pts <= current_peak_pts * 0.80):  # Retraced >= 20% from peak
                         try:
                             candles_m1 = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)("M5")
                             if candles_m1 is not None and len(candles_m1) >= 2:
