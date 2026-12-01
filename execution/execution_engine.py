@@ -1326,6 +1326,24 @@ class QuantGoldExecutionEngine:
         except Exception as _de_err:
             logger.debug(f"Dual-engine pole matrix note: {_de_err}")
 
+        # REALTIME_SELF_TRAINER_V9: Apply immediate post-trade lessons before firing signal
+        if final_action in ("BUY", "SELL"):
+            try:
+                from realtime_self_trainer import get_realtime_self_trainer
+                _st_ok, _st_conf, _st_msg = get_realtime_self_trainer().evaluate_entry_lesson(
+                    direction=final_action,
+                    curr_p=curr_p,
+                    confidence=win_prob,
+                    setup=_engine_source,
+                )
+                if not _st_ok:
+                    final_action = "HOLD"
+                    reason = f"[{_st_msg}] | {reason}"
+                else:
+                    win_prob = _st_conf
+            except Exception as _st_e:
+                logger.debug(f"Self-trainer entry check note: {_st_e}")
+
         if final_action == "BUY":
             sl_price, tp1_price, tp2_price, tp3_price = prospective_buy["sl"], prospective_buy["tp1"], prospective_buy["tp2"], prospective_buy["tp3"]
         elif final_action == "SELL":
@@ -2615,8 +2633,41 @@ class QuantGoldExecutionEngine:
                         if matched_bp:
                             continue
                         logger.info(f"🏛️ [BROKER SYNC] Gold trade {deal_id} was closed on Capital.com broker for user {cid}.")
+                    try:
+                        from realtime_self_trainer import get_realtime_self_trainer
+                        _ep_s = float(tr.get("entry_price") or 0.0)
+                        _dir_s = str(tr.get("direction") or "BUY").upper()
+                        _xp_s = float(locals().get("curr_p") or _ep_s)
+                        _pk_s = float(self._trade_peak_pts.get(str(deal_id), 0.0) if hasattr(self, "_trade_peak_pts") else 0.0)
+                        if _ep_s > 0:
+                            _lrn_s = get_realtime_self_trainer().record_trade_outcome(
+                                deal_id=deal_id,
+                                direction=_dir_s,
+                                entry_price=_ep_s,
+                                exit_price=_xp_s,
+                                peak_pts=_pk_s,
+                                setup=str(tr.get("setup") or "BROKER_SYNC_EXIT"),
+                                close_reason="SL_OR_BE_EXIT",
+                            )
+                            logger.info(f"🧠 [IMMEDIATE SELF-TRAINING] {_lrn_s['lesson']} (Peak was +{_pk_s:.2f} pts)")
+                    except Exception:
+                        pass
                         if hasattr(db, "update_capital_auto_trade_close"):
                             db.update_capital_auto_trade_close(deal_id, exit_price=curr_p, pnl=upl)
+                        try:
+                            from realtime_self_trainer import get_realtime_self_trainer
+                            _lrn = get_realtime_self_trainer().record_trade_outcome(
+                                deal_id=deal_id,
+                                direction=dir_side,
+                                entry_price=entry_p,
+                                exit_price=curr_p,
+                                peak_pts=current_peak_pts,
+                                setup=str(tr.get("setup") or "APEX_HARVEST"),
+                                close_reason=harvest_tag,
+                            )
+                            logger.info(f"🧠 [IMMEDIATE SELF-TRAINING] {_lrn['lesson']} (PnL: {_lrn['pnl_pts']:+.2f} pts)")
+                        except Exception:
+                            pass
                         
                         if upl > 0 or pips > 0 or scale_tier >= 1:
                             key_close = f"{deal_id}:CLOSED"
@@ -2799,7 +2850,7 @@ class QuantGoldExecutionEngine:
                             is_apex_tp = True
                             apex_flip_dir = "SELL" if dir_side == "BUY" else "BUY"
                             apex_reason_tag = f"APEX TP + INSTANT {apex_flip_dir} FLIP"
-                        elif current_peak_pts >= 1.65 and _climax_turn and _pb_pts >= max(0.22, current_peak_pts * 0.08):
+                        elif current_peak_pts >= getattr(__import__('realtime_self_trainer').get_realtime_self_trainer(), 'adaptive_apex_min_pts', 1.65) and _climax_turn and _pb_pts >= max(0.20, current_peak_pts * 0.08):
                             is_apex_tp = True
                             if _flip_ready:
                                 apex_flip_dir = "SELL" if dir_side == "BUY" else "BUY"
