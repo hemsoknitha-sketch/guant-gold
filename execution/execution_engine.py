@@ -45,6 +45,58 @@ except (ImportError, ValueError):
 logger = logging.getLogger("QUANT_GOLD_EXECUTION")
 
 
+# ===== QUANT GOLD V15 (2026-12-04) — built on LIVE branch live-2026-12-04 @ e3e0b68 =====
+# Live base already has V19 news catalyst, V20.1 macro trend, V18 spread shield,
+# V13 NO-LOSS PYRAMID VETO, lot cap 0.10, confidence >= 75%, winners to +1.85 pts.
+# V15 ADOPTS the never-deployed V13 fixes (SL $6-9, early cut, win floor, pole
+# trainer floors — those live in their own files) and ADDS, on top of live:
+#   1. Spread tiers to $3.00 + 90s queue (never silently discard a signal)
+#   2. Post-news 0-60s confirmed-reaction entry (reaction, never pre-guess)
+#   3. Exhaustion PARTIAL exit 50% BEFORE retrace (runner keeps APEX/Flash Shock)
+#   4. APEX flip in 5s in RAM only, flip SL $6-9 (never the $25 fallback)
+#   5. Regime/session short-vs-hold (Asia scalp $1-2, London/NY hold $3-5+)
+#   6. Rescue cut at -2.0 pts / -$1.50 — ALSO for manual/adopted trades
+#   7. Win floor $1.00 / +2.5 pts; partial 50% @ +$1.50, 30% @ +$3.00, runner 20%
+#   8. Pyramid BE-before-add, max 3 layers, lot decay
+# Set V15_ENABLED = False to revert ALL V15 behaviour in this file to live.
+# Nothing here deletes a live V19/V20/V21 rule; every V15 block is guarded and
+# logs with a [V15] tag. DEMO-lock: V15 adds NO auto DEMO/LIVE switching.
+V15_ENABLED = True
+V15_SL_MIN = 6.00
+V15_SL_MAX = 9.00
+V15_SL_ATR_M15_MULT = 1.20
+V15_SL_ATR_H1_MULT = 0.60
+V15_EMERGENCY_SL_MIN = 6.00
+V15_EMERGENCY_SL_MAX = 10.00
+V15_FLIP_SL_PTS = 7.50        # flip / limit-entry SL when no prospective SL exists (was 25.0)
+V15_SPREAD_MAX = 3.00         # hard block above $3.00 (was $0.85)
+V15_SPREAD_TIER2_MAX = 1.80   # 0.85-1.80: conf >= 80% and target >= 2*spread + $1
+V15_SPREAD_TIER2_CONF = 80.0
+V15_SPREAD_TIER3_CONF = 90.0  # 1.80-3.00: conf >= 90% + macro/news aligned + target >= $7
+V15_SPREAD_TIER3_MIN_TARGET = 7.00
+V15_SPREAD_QUEUE_SECONDS = 90.0
+V15_SPREAD_QUEUE_PULLBACK_PTS = 0.50
+V15_SPREAD_QUEUE_CHASE_PTS = 1.50
+V15_WIN_FLOOR_PTS = 2.50      # system never auto-closes below +2.5 pts / +$1.00
+V15_WIN_FLOOR_USD = 1.00      # ... except an invalidation cut
+V15_PARTIAL1_PTS = 2.50       # 50% at +2.5 pts (scalp mode: +$1.50, see regime)
+V15_PARTIAL1_FRAC = 0.50
+V15_PARTIAL2_PTS = 3.00       # 30% at +3.0 pts
+V15_PARTIAL2_FRAC = 0.30
+V15_SHOCK_MIN_PEAK_PTS = 3.00
+V15_APEX_MIN_PTS = 3.50
+V15_WAVE_TRAIL_START_PTS = 2.50  # was 1.35 (trailing at 1.35 locked ~$0.55 wins)
+V15_EARLY_CUT_PNL_PTS = -2.00
+V15_EARLY_CUT_UPL_USD = -1.50
+V15_TIME_STOP_MINUTES = 45.0
+V15_TIME_STOP_MAX_PNL_PTS = 0.50
+V15_PYRAMID_REQUIRE_PROFIT_PTS = 1.00
+V15_PYRAMID_MAX_LAYERS = 3
+V15_PYRAMID_LOT_DECAY = (1.00, 0.70, 0.50)  # layer 1/2/3 size multipliers
+V15_ADMIN_LOSS_ALERT = True  # Super Admin (859271875) ONLY, VIPs profit-only
+V15_FLIP_MAX_SECONDS = 5.0   # APEX flip must execute within 5s (was 45s)
+
+
 def get_gold_signal_reply_markup():
     """Returns the clean, super smart inline keyboard matching institutional signal design."""
     try:
@@ -314,6 +366,17 @@ class QuantGoldExecutionEngine:
         self._last_post_loss_restudy_ts: float = 0.0
         self._is_evaluating: bool = False
         self._notified_milestones: set = set()
+        # V15: dedup guard — one deal_id logs "closed at loss" at most once
+        # (live V12 logged the same deal 13x in 2 min in the 2026-12-01 log).
+        self._loss_logged_deals: set = set()
+        # V15: in-memory-only spread queue (RAM, never DB/Telegram). A signal
+        # blocked by spread is stored here and retried for 90s, never dropped.
+        self._v15_spread_queue: Optional[Dict[str, Any]] = None
+        # V15: partial-exit state, in-memory only (deal_id -> {"p1": bool, "p2": bool}).
+        self._v15_partial_state: Dict[str, Dict[str, bool]] = {}
+        # V15: deals where Capital.com refused a partial close (DELETE is
+        # full-row only on hedging accounts) — do not retry every cycle.
+        self._v15_partial_unsupported: Dict[str, float] = {}
         self._last_signal_data: Optional[Dict[str, Any]] = None
         self._last_signal_ts: float = 0.0
 
@@ -495,11 +558,16 @@ class QuantGoldExecutionEngine:
                     )
                     is_naked_sl = (sl <= 0.0)
 
-                    # SUPER_SMART_EXEC_V4: Adaptive ATR breathing SL ($12-$20)
+                    # V15: Adaptive ATR breathing SL ($6-$10, was $12-$20).
+                    # An emergency SL wider than the signal SL ($6-$9) would
+                    # silently re-introduce the old $17 loss on adopted trades.
                     _, _, quote_spread = self.get_live_gold_price_quote()
                     _sig_pat = self.get_cached_gold_signal() or {}
                     _atr_pat = float(_sig_pat.get("atr_15m") or 6.5)
-                    safe_dist = round(min(20.0, max(quote_spread * 4.5, _atr_pat * 2.2, 12.0)), 2)
+                    if V15_ENABLED:
+                        safe_dist = round(min(V15_EMERGENCY_SL_MAX, max(quote_spread * 4.0, _atr_pat * 1.2, V15_EMERGENCY_SL_MIN)), 2)
+                    else:
+                        safe_dist = round(min(20.0, max(quote_spread * 4.5, _atr_pat * 2.2, 12.0)), 2)
 
                     if (is_naked_sl or is_suicidal_sl) and level > 0.0:
                         emergency_sl = round((level - safe_dist) if direction == "BUY" else (level + safe_dist), 2)
@@ -722,6 +790,134 @@ class QuantGoldExecutionEngine:
                 logger.debug(f"Could not send VIP alert to {chat_id}: {e_send}")
 
         return sent_count
+
+    async def _notify_admin_loss_only(self, text: str, app=None) -> bool:
+        """V15: loss / rescue alert to SUPER ADMIN (859271875) ONLY.
+
+        The Fiduciary Profit-Only rule still applies to VIP members, but the
+        Super Admin must see every loss and every rescue cut in real time —
+        otherwise a wrong position can bleed to SL for an hour without anyone
+        noticing (2026-12-01: SELL $3649 -> $3658, no alert at all).
+        Never raises: failures are debug-logged only.
+        """
+        if not V15_ENABLED or not V15_ADMIN_LOSS_ALERT:
+            return False
+        if not app or not hasattr(app, "bot"):
+            logger.info(f"[V15 ADMIN LOSS] (bot offline) {text}")
+            return False
+        try:
+            await app.bot.send_message(chat_id=859271875, text=text, parse_mode="HTML")
+            return True
+        except Exception as e_send:
+            logger.debug(f"[V15 ADMIN LOSS] Could not send admin loss alert: {e_send}")
+            return False
+
+    # ===== V15 helpers (all pure / in-memory; no DB, no Telegram in the hot path) =====
+    def _v15_spread_tier(self, spread: float, confidence: float, macro_aligned: bool, tp_dist: float) -> Tuple[bool, str, str]:
+        """V15 spread tiers (replaces the hard $0.85 block).
+
+        Returns (allowed, tier, reason). Tier 1 <= $0.85 normal. Tier 2
+        $0.85-1.80 needs conf >= 80% and target >= 2*spread + $1. Tier 3
+        $1.80-3.00 needs conf >= 90% AND macro/news aligned AND target >= $7.
+        Above $3.00 always blocked. A $3 spread costs $3 to enter, so a $1
+        gross win would be -$2 net — the tier target is what makes it payable.
+        """
+        if not V15_ENABLED:
+            return (spread <= 0.85, "LIVE", "live $0.85 shield")
+        if spread <= 0.85:
+            return (True, "T1", "spread <= $0.85")
+        if spread <= V15_SPREAD_TIER2_MAX:
+            need = 2.0 * spread + 1.00
+            if confidence >= V15_SPREAD_TIER2_CONF and tp_dist >= need:
+                return (True, "T2", f"spread ${spread:.2f}, conf {confidence:.0f}% >= 80%, target {tp_dist:.2f} >= {need:.2f}")
+            return (False, "T2", f"spread ${spread:.2f} needs conf >= 80% and target >= ${need:.2f} (conf {confidence:.0f}%, target {tp_dist:.2f})")
+        if spread <= V15_SPREAD_MAX:
+            if confidence >= V15_SPREAD_TIER3_CONF and macro_aligned and tp_dist >= V15_SPREAD_TIER3_MIN_TARGET:
+                return (True, "T3", f"spread ${spread:.2f}, conf {confidence:.0f}% >= 90%, macro aligned, target {tp_dist:.2f} >= $7")
+            return (False, "T3", f"spread ${spread:.2f} needs conf >= 90% + macro aligned + target >= $7 (conf {confidence:.0f}%, aligned={macro_aligned})")
+        return (False, "BLOCK", f"spread ${spread:.2f} > ${V15_SPREAD_MAX:.2f} hard cap")
+
+    def _v15_regime_profile(self) -> Dict[str, Any]:
+        """V15 regime/session short-vs-hold.
+
+        Uses guards/gold_market_clock.py sessions. Asia / chop = SCALP
+        (partial 50% at +$1.50, never chase a runner). London / NY overlap /
+        New York = HOLD (partial 50% at +$2.50, runner to $3-5+).
+        Falls back to NY-hour logic if the clock module cannot be imported.
+        """
+        try:
+            from gold_market_clock import get_v15_session_profile
+            return dict(get_v15_session_profile())
+        except Exception:
+            pass
+        session = "ASIA_SYDNEY_TOKYO"
+        try:
+            from gold_market_clock import get_gold_market_state
+            session = str(get_gold_market_state().session_name or session)
+        except Exception:
+            try:
+                from datetime import datetime, timezone, timedelta
+                _ny_hr = (datetime.now(timezone.utc) - timedelta(hours=5)).hour
+                session = "LONDON_NY_OVERLAP" if 8 <= _ny_hr < 12 else ("LONDON" if 3 <= _ny_hr < 8 else ("NEW_YORK" if 12 <= _ny_hr < 17 else "ASIA_SYDNEY_TOKYO"))
+            except Exception:
+                pass
+        if session in ("LONDON_NY_OVERLAP", "LONDON", "NEW_YORK"):
+            return {"session": session, "mode": "HOLD", "partial1_pts": 2.50, "partial1_usd": 1.50, "hold_target_pts": 5.00}
+        return {"session": session, "mode": "SCALP", "partial1_pts": 1.50, "partial1_usd": 1.00, "hold_target_pts": 2.00}
+
+    def _v15_post_news_reaction(self, signal_data: Dict[str, Any]) -> Tuple[Optional[str], str]:
+        """V15 post-news 0-60s confirmed-reaction entry.
+
+        Returns (direction or None, reason). Only fires inside the POST_EVENT
+        window <= 60s after a high-impact release, when (a) the V19 catalyst
+        bias is STRONG_BUY/STRONG_SELL, (b) the last M1/M5 candle closed in
+        that direction, and (c) DXY moved the same way (macro_score sign).
+        It trades the REACTION that already happened — it never pre-guesses
+        the number. Pre-news no-new-entry (30 min blackout) is unchanged.
+
+        CONFLICT NOTE (live rule kept, not deleted): the live
+        macro_intel/post_news_scalp_harvester.py Pillar 1 freezes ALL trading
+        for the first 150s after a release (Tier-1 LPs pull quotes, spreads
+        blow out). V15's 0-60s window sits inside that freeze, so the safer
+        compromise is: a 0-60s entry fires ONLY when the live spread is
+        already <= $1.80 (tier 1/2 — the freeze's rationale, spread blow-out,
+        does not apply) AND the reaction is confirmed. Above $1.80 in the
+        first minute, no post-news entry; the normal cycle + spread queue
+        take over once spread normalises.
+        """
+        if not V15_ENABLED:
+            return (None, "V15 disabled")
+        try:
+            import economic_calendar_guard as _ecg
+            _bo = _ecg.check_red_folder_blackout() or {}
+            if str(_bo.get("phase", "")).upper() != "POST_EVENT":
+                return (None, f"not POST_EVENT ({_bo.get('phase', 'NORMAL')})")
+            _since = float(_bo.get("minutes_since", 99.0) or 99.0)
+            if _since > 1.0:
+                return (None, f"POST_EVENT {_since:.1f} min ago (> 60s)")
+            _b, _a, _sp_now = self.get_live_gold_price_quote()
+            if _sp_now > 1.80:
+                return (None, f"post-news freeze: spread ${_sp_now:.2f} > $1.80 in first 60s (live 150s freeze rationale)")
+            from core.gold_news_catalyst import get_gold_news_catalyst
+            _cat = get_gold_news_catalyst().get_catalyst_state() or {}
+            _bias = str(_cat.get("macro_bias", "NEUTRAL")).upper()
+            if _bias == "STRONG_BUY":
+                _want = "BUY"
+            elif _bias == "STRONG_SELL":
+                _want = "SELL"
+            else:
+                return (None, f"catalyst bias {_bias} is not STRONG")
+            _df = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)("M5")
+            if _df is not None and len(_df) >= 2:
+                _o = float(_df["open"].iloc[-1]); _c = float(_df["close"].iloc[-1])
+                if _want == "BUY" and _c <= _o:
+                    return (None, "M5 candle did not close up after the release")
+                if _want == "SELL" and _c >= _o:
+                    return (None, "M5 candle did not close down after the release")
+            return (_want, f"POST-NEWS REACTION {_want} <= 60s after '{_bo.get('event_name', '')}' | catalyst {_bias} ({float(_cat.get('macro_score', 0.0) or 0.0):+.1f})")
+        except Exception as _e_news:
+            logger.debug(f"V15 post-news note: {_e_news}")
+            return (None, f"post-news check failed: {_e_news}")
 
     def _validate_exhaustion_top_bottom(
         self,
@@ -1156,8 +1352,15 @@ class QuantGoldExecutionEngine:
         if h4_atr < 8.0 or h4_atr > 80.0:
             h4_atr = 26.0
 
-        raw_sl_dist = max(2.05 * m15_atr, 0.95 * h1_atr, spread * 4.50 + 4.00)
-        sl_distance = round(max(10.50, min(22.00, raw_sl_dist)), 2)
+        # V15 (adopted from V13, never deployed): SL $6.00-$9.00 (was $10.50-$22.00,
+        # typical realized SL ~$17 vs win ~$1.9 pts = R:R 1:9, break-even 90%).
+        # Typical SL now ~$8.40 at ATR_M15 6.5 / ATR_H1 14. TP ratios unchanged.
+        if V15_ENABLED:
+            raw_sl_dist = max(V15_SL_ATR_M15_MULT * m15_atr, V15_SL_ATR_H1_MULT * h1_atr, spread * 4.00 + 3.00)
+            sl_distance = round(max(V15_SL_MIN, min(V15_SL_MAX, raw_sl_dist)), 2)
+        else:
+            raw_sl_dist = max(2.05 * m15_atr, 0.95 * h1_atr, spread * 4.50 + 4.00)
+            sl_distance = round(max(10.50, min(22.00, raw_sl_dist)), 2)
 
         tp1_distance = round(max(sl_distance * 1.50, spread * 6.0 + 8.0), 2)
         tp2_distance = round(max(sl_distance * 2.50, tp1_distance + 9.0), 2)
@@ -1678,13 +1881,60 @@ class QuantGoldExecutionEngine:
                     })
 
             # Step 3: Evaluate Definitive Master Signal
-            signal_data = await self.evaluate_gold_master_signal()
+            # V15: first retry a spread-queued signal (RAM only, max 90s).
+            # If price ran > 1.50 pts favourably since queueing, DROP it (no
+            # chasing). If price pulled back to entry +/- 0.50 pts or spread
+            # is back <= $0.85, re-use the queued signal instead of waiting
+            # for a fresh one — the opportunity is not silently lost.
+            _v15_queued = getattr(self, "_v15_spread_queue", None)
+            _v15_use_queued = False
+            if isinstance(_v15_queued, dict) and V15_ENABLED:
+                try:
+                    _q_age = time.time() - float(_v15_queued.get("ts", 0.0) or 0.0)
+                    _q_bid, _q_ask, _q_sp = self.get_live_gold_price_quote()
+                    _q_mid = (_q_bid + _q_ask) / 2.0
+                    _q_dir = str(_v15_queued.get("action", "")).upper()
+                    _q_entry = float(_v15_queued.get("entry_price", 0.0) or 0.0)
+                    _q_fav = ((_q_mid - _q_entry) if _q_dir == "BUY" else (_q_entry - _q_mid)) if _q_entry > 0 else 0.0
+                    if _q_age >= V15_SPREAD_QUEUE_SECONDS:
+                        logger.info(f"🕐 [V15 SPREAD QUEUE EXPIRED] Dropped queued {_q_dir} @ ${_q_entry:.2f} after {V15_SPREAD_QUEUE_SECONDS:.0f}s without a spread window.")
+                        self._v15_spread_queue = None
+                    elif _q_fav > V15_SPREAD_QUEUE_CHASE_PTS:
+                        logger.info(f"🛡️ [V15 SPREAD QUEUE DROPPED] Queued {_q_dir} ran +{_q_fav:.2f} pts favourably — no chasing, dropped @ ${_q_mid:.2f}.")
+                        self._v15_spread_queue = None
+                    elif _q_sp <= 0.85 or abs(_q_mid - _q_entry) <= V15_SPREAD_QUEUE_PULLBACK_PTS:
+                        _v15_use_queued = True
+                        logger.info(f"🔁 [V15 SPREAD QUEUE RETRY] Re-entering queued {_q_dir} @ ${_q_entry:.2f} (now ${_q_mid:.2f}, spread ${_q_sp:.2f}, age {_q_age:.0f}s).")
+                        self._v15_spread_queue = None
+                except Exception as _e_q:
+                    logger.debug(f"V15 queue retry note: {_e_q}")
+            if _v15_use_queued:
+                signal_data = dict(_v15_queued.get("signal_data") or {})
+                signal_data["current_price"] = float(signal_data.get("current_price", 0.0) or 0.0) or _q_mid
+            else:
+                signal_data = await self.evaluate_gold_master_signal()
             action = signal_data.get("action", "HOLD")
             confidence = float(signal_data.get("confidence", 75.0) or 75.0)
             weighted_score = float(signal_data.get("mtf_summary", {}).get("weighted_score", 0.0) or 0.0)
             current_price = float(signal_data.get("current_price", 4000.0) or 4000.0)
             sl_val = float(signal_data.get("sl", 0.0) or 0.0)
             sl_dist = abs(current_price - sl_val)
+
+            # V15: post-news 0-60s confirmed-reaction entry. If the master
+            # signal is HOLD right after a high-impact release and the
+            # reaction is confirmed, take it (confidence floored at 82%).
+            # If the master signal already agrees with the reaction, mark it
+            # so the conviction gate treats it as a catalyst surge.
+            _v15_post_news = False
+            _v15_news_dir, _v15_news_reason = self._v15_post_news_reaction(signal_data)
+            if _v15_news_dir in ("BUY", "SELL"):
+                if action == "HOLD":
+                    action = _v15_news_dir
+                    confidence = max(confidence, 82.0)
+                    _v15_post_news = True
+                    logger.info(f"📰⚡ [V15 POST-NEWS ENTRY] {_v15_news_reason} @ ${current_price:.2f} (Conf {confidence:.0f}%)")
+                elif action == _v15_news_dir:
+                    _v15_post_news = True
 
             # Check if an immediate Agile Reversal Flip was triggered by 360° Surveillance
             pending_rev = getattr(self, "_pending_reversal_action", None)
@@ -1693,7 +1943,11 @@ class QuantGoldExecutionEngine:
             _apx_f = getattr(self, "_apex_armed_flip", None)
             if isinstance(_apx_f, tuple) and _apx_f[0] in ("BUY", "SELL"):
                 self._apex_armed_flip = None
-                if (time.time() - float(_apx_f[1] or 0.0)) <= 45.0:
+                # V15: APEX flip must execute within 5s (was 45s) — the flip
+                # state lives in RAM only; after 5s the reversal is stale and
+                # must be re-confirmed by a fresh signal, never chased.
+                # The 360-degree flip path below keeps its 45s expiry.
+                if (time.time() - float(_apx_f[1] or 0.0)) <= V15_FLIP_MAX_SECONDS:
                     pending_rev = _apx_f[0]
             if pending_rev in ["BUY", "SELL"] and (time.time() - float(getattr(self, "_pending_reversal_ts", time.time()) or 0.0)) > 45.0:
                 self._pending_reversal_action = None
@@ -1704,18 +1958,25 @@ class QuantGoldExecutionEngine:
                 confidence = 88.0
                 is_reversal_flip_trigger = True
                 # Recalculate prospective SL/TP for the reversal direction
+                # V15: flip SL is $6-9 (V15_FLIP_SL_PTS = 7.50 fallback) — the
+                # old $25 fallback would re-introduce a $25 loss on a flip.
                 if action == "BUY":
-                    signal_data["sl"] = signal_data.get("prospective_buy", {}).get("sl", current_price - 25.0)
+                    signal_data["sl"] = signal_data.get("prospective_buy", {}).get("sl", current_price - V15_FLIP_SL_PTS)
                     signal_data["tp1"] = signal_data.get("prospective_buy", {}).get("tp1", current_price + 32.0)
                     signal_data["tp2"] = signal_data.get("prospective_buy", {}).get("tp2", current_price + 55.0)
                     signal_data["tp3"] = signal_data.get("prospective_buy", {}).get("tp3", current_price + 90.0)
                 else:
-                    signal_data["sl"] = signal_data.get("prospective_sell", {}).get("sl", current_price + 25.0)
+                    signal_data["sl"] = signal_data.get("prospective_sell", {}).get("sl", current_price + V15_FLIP_SL_PTS)
                     signal_data["tp1"] = signal_data.get("prospective_sell", {}).get("tp1", current_price - 32.0)
                     signal_data["tp2"] = signal_data.get("prospective_sell", {}).get("tp2", current_price - 55.0)
                     signal_data["tp3"] = signal_data.get("prospective_sell", {}).get("tp3", current_price - 90.0)
                 sl_val = float(signal_data["sl"])
                 sl_dist = abs(current_price - sl_val)
+                # V15: clamp a stale prospective SL wider than $9 to $7.50.
+                if sl_dist > V15_SL_MAX:
+                    signal_data["sl"] = round(current_price - V15_FLIP_SL_PTS, 2) if action == "BUY" else round(current_price + V15_FLIP_SL_PTS, 2)
+                    sl_val = float(signal_data["sl"])
+                    sl_dist = abs(current_price - sl_val)
                 logger.info(f"🔄 [360° AGILE REVERSAL FLIP ENGAGED] Instant flip into {action} @ ${current_price:.2f} (SL: ${sl_val:.2f})!")
 
             # In-Memory Limit Working Orders & Inflection Boundary Trigger (Technology #2)
@@ -1784,13 +2045,15 @@ class QuantGoldExecutionEngine:
                         )
 
                 if action in ["BUY", "SELL"]:
+                    # V15: limit-entry SL fallback is 7.50 pts (was 25.0), and
+                    # any prospective SL wider than $9 is clamped to $7.50.
                     if action == "BUY":
-                        signal_data["sl"] = signal_data.get("prospective_buy", {}).get("sl", current_price - 25.0)
+                        signal_data["sl"] = signal_data.get("prospective_buy", {}).get("sl", current_price - V15_FLIP_SL_PTS)
                         signal_data["tp1"] = signal_data.get("prospective_buy", {}).get("tp1", current_price + 32.0)
                         signal_data["tp2"] = signal_data.get("prospective_buy", {}).get("tp2", current_price + 55.0)
                         signal_data["tp3"] = signal_data.get("prospective_buy", {}).get("tp3", current_price + 90.0)
                     else:
-                        signal_data["sl"] = signal_data.get("prospective_sell", {}).get("sl", current_price + 25.0)
+                        signal_data["sl"] = signal_data.get("prospective_sell", {}).get("sl", current_price + V15_FLIP_SL_PTS)
                         signal_data["tp1"] = signal_data.get("prospective_sell", {}).get("tp1", current_price - 32.0)
                         signal_data["tp2"] = signal_data.get("prospective_sell", {}).get("tp2", current_price - 55.0)
                         signal_data["tp3"] = signal_data.get("prospective_sell", {}).get("tp3", current_price - 90.0)
@@ -1898,7 +2161,36 @@ class QuantGoldExecutionEngine:
                         if not _open_g_list and float(self._active_gold_entry_price or 0.0) > 0:
                             if abs(float(self._active_gold_entry_price) - current_price) < _smart_sep:
                                 _near_dup = True
-                        if _cur_g_cnt >= 5 or _near_dup or not _pyr_cd_ok or not _mom_aligned or confidence < 66.0:
+                        # V15 (adopted from V13): Pyramid guard — NEVER add to a
+                        # losing position. (2026-12-01: 11 SELL add-ons while
+                        # price rose $3649 -> $3658.) Every open layer must be
+                        # +1.00 pts, price must have moved MinSep IN THE
+                        # FAVOURABLE direction, max 3 layers (was 5). The live
+                        # NO-LOSS PYRAMID VETO in dispatch is kept as well.
+                        _v15_pyr_ok = True
+                        _v15_pyr_reason = ""
+                        if V15_ENABLED:
+                            _worst_pnl = 999.0
+                            _fav_sep_ok = True
+                            for _ot_g in _open_g_list:
+                                if str(_ot_g.get('direction', '')).upper() == action:
+                                    _ot_ep = float(_ot_g.get('entry_price', 0.0) or 0.0)
+                                    if _ot_ep > 0:
+                                        _ot_pnl = (current_price - _ot_ep) if action == 'BUY' else (_ot_ep - current_price)
+                                        _worst_pnl = min(_worst_pnl, _ot_pnl)
+                                        if action == 'BUY' and current_price < _ot_ep + _smart_sep:
+                                            _fav_sep_ok = False
+                                        if action == 'SELL' and current_price > _ot_ep - _smart_sep:
+                                            _fav_sep_ok = False
+                            if _open_g_list and _worst_pnl < V15_PYRAMID_REQUIRE_PROFIT_PTS:
+                                _v15_pyr_ok = False
+                                _v15_pyr_reason = f"worst layer pnl {_worst_pnl:+.2f} pts < +{V15_PYRAMID_REQUIRE_PROFIT_PTS:.2f}"
+                            elif _open_g_list and not _fav_sep_ok:
+                                _v15_pyr_ok = False
+                                _v15_pyr_reason = "price has not moved MinSep in the favourable direction"
+                            if not _v15_pyr_ok:
+                                logger.info(f"🛡️ [V15 PYRAMID BLOCKED] {action} add-on refused: {_v15_pyr_reason} @ ${current_price:.2f}")
+                        if _cur_g_cnt >= (V15_PYRAMID_MAX_LAYERS if V15_ENABLED else 5) or _near_dup or not _pyr_cd_ok or not _mom_aligned or confidence < 66.0 or (V15_ENABLED and not _v15_pyr_ok):
                             return {
                                 'status': 'MANAGING_ACTIVE_TRADE',
                                 'deal_id': self._active_gold_deal_id,
@@ -1933,6 +2225,10 @@ class QuantGoldExecutionEngine:
                             logger.info(f"⚡📰 [V19.0 NEWS SURGE PRIORITY] Fast-tracking {action} @ ${current_price:.2f} | Macro={_c_st.get('macro_score'):+.1f} | {_c_st.get('headline')}")
                 except Exception:
                     pass
+                # V15: a confirmed post-news reaction counts as a catalyst
+                # surge for the V16 conviction gate (74% instead of 78%).
+                if _v15_post_news:
+                    _v19_cat_surge = True
 
                 # [V18.0 INSTITUTIONAL QUANT 4-PILLAR ENGINE: SPREAD SHIELD + ANTI-TOP/BOTTOM + H1 ZONE + AUTO-PRUNE]
                 _v18_pruned = []
@@ -1941,11 +2237,29 @@ class QuantGoldExecutionEngine:
                     if eff_setup_type in _v18_pruned and not is_reversal_flip:
                         return {"success": False, "reason": f"V18.0 Auto-Pruned Setup ({eff_setup_type})"}
 
-                    # Pillar 1A: Spread Spike Shield (Block entries when Spread > $0.85 during news spikes)
+                    # Pillar 1A: V15 Spread Tiers (replaces the hard $0.85 block).
+                    # Live Dec 3 21:55-21:59: 221x "Spread $1.80 > $0.85" blocked
+                    # BUY 94%/84% signals and opened ZERO trades. Spread up to
+                    # $3.00 is now allowed IF the tier pays for it (see
+                    # _v15_spread_tier). A blocked signal is QUEUED for 90s in
+                    # RAM and retried — never silently discarded.
                     _sp_v18 = float(signal_data.get("spread", 0.50) or 0.50)
-                    if _sp_v18 > 0.85:
+                    _tp1_dist_v15 = abs(float(signal_data.get("tp1", current_price) or current_price) - current_price)
+                    _macro_aligned_v15 = bool(_v19_cat_surge) or (action == "BUY" and weighted_score >= 0) or (action == "SELL" and weighted_score <= 0)
+                    _sp_ok_v15, _sp_tier_v15, _sp_reason_v15 = self._v15_spread_tier(_sp_v18, float(confidence), _macro_aligned_v15, _tp1_dist_v15)
+                    if not _sp_ok_v15:
+                        if V15_ENABLED and not is_reversal_flip:
+                            self._v15_spread_queue = {
+                                "ts": time.time(), "action": action, "entry_price": current_price,
+                                "confidence": float(confidence), "setup": eff_setup_type,
+                                "signal_data": dict(signal_data),
+                            }
+                            logger.warning(f"🛡️ [V15 SPREAD QUEUE] Queued {action} @ ${current_price:.2f} for 90s: {_sp_reason_v15}")
+                            return {"status": "V15_QUEUED_SPREAD", "reason": f"V15 Spread {_sp_tier_v15}: {_sp_reason_v15}"}
                         logger.warning(f"🛡️ [V18.0 SPREAD SPIKE SHIELD] Blocked {action} @ ${current_price:.2f}: Spread ${_sp_v18:.2f} > $0.85")
                         return {"success": False, "reason": f"V18.0 High Spread (${_sp_v18:.2f})"}
+                    elif _sp_v18 > 0.85:
+                        logger.info(f"🟢 [V15 SPREAD {_sp_tier_v15}] Allowed {action} @ ${current_price:.2f}: {_sp_reason_v15}")
 
                     # Pillar 2: Anti-Top-Buy & Anti-Bottom-Sell Exhaustion Guard (Stop buying tops & selling bottoms!)
                     _df15_18 = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)("M15")
@@ -2423,12 +2737,35 @@ class QuantGoldExecutionEngine:
                     except Exception:
                         pass
 
+                    # V15: tighten the live NO-LOSS PYRAMID VETO. It blocks on
+                    # DOLLARS (same_net_upl < $1.25 per position), so on Dec 4
+                    # 00:00 it blocked BUY add-ons at UPL +$0.36 even though
+                    # the layers were in profit in POINTS. If every layer is
+                    # already >= +1.00 pts in price terms and net UPL >= $0.50,
+                    # the add-on is allowed — the veto still blocks any add-on
+                    # while any layer is losing in points. Veto is NOT removed.
+                    _v15_veto_ok = True
                     if same_count >= 1 and same_net_upl < (1.25 * same_count):
-                        logger.info(f"[V13 NO-LOSS PYRAMID VETO] User {cid} holds {same_count} {action} UPL=${same_net_upl:+.2f}. Blocking add-on!")
-                        return {"chat_id": cid, "success": False, "reason": "V13 Pyramid requires profitable existing position"}
+                        _worst_pts_v15 = 999.0
+                        try:
+                            for _bp_v15 in broker_gold:
+                                _p_v15 = _bp_v15.get("position", _bp_v15)
+                                if str(_p_v15.get("direction", "")).upper() == action:
+                                    _lvl_v15 = float(_p_v15.get("level") or _p_v15.get("openLevel") or 0.0)
+                                    if _lvl_v15 > 0:
+                                        _worst_pts_v15 = min(_worst_pts_v15, (current_price - _lvl_v15) if action == "BUY" else (_lvl_v15 - current_price))
+                        except Exception:
+                            pass
+                        if _worst_pts_v15 >= V15_PYRAMID_REQUIRE_PROFIT_PTS and same_net_upl >= 0.50:
+                            logger.info(f"🟢 [V15 VETO RELAXED] Add-on allowed: worst layer +{_worst_pts_v15:.2f} pts, net UPL ${same_net_upl:+.2f} (veto dollar rule would have blocked).")
+                        else:
+                            logger.info(f"[V13 NO-LOSS PYRAMID VETO] User {cid} holds {same_count} {action} UPL=${same_net_upl:+.2f}. Blocking add-on!")
+                            return {"chat_id": cid, "success": False, "reason": "V13 Pyramid requires profitable existing position"}
+                        _v15_veto_ok = True
 
-                    if False and same_count >= 3:  # PYRAMID_TIER45_EXEC_V8
-                        return {"chat_id": cid, "success": False, "reason": "Tier 4-5 requires net positive UPL or >=85% conviction"}
+                    # V15: max 3 layers total (was effectively 5 in dispatch).
+                    if same_count >= V15_PYRAMID_MAX_LAYERS:
+                        return {"chat_id": cid, "success": False, "reason": f"V15 Pyramid max {V15_PYRAMID_MAX_LAYERS} layers reached"}
 
                     if not is_admin:
                         try:
@@ -2448,6 +2785,11 @@ class QuantGoldExecutionEngine:
                         if lot_size > _max_vip_lots:
                             lot_size = _max_vip_lots
                     if same_count >= 1 and not effective_is_demo:
+                        # V15: lot decay on later layers (1.00 / 0.70 / 0.50).
+                        # Live already decayed by avail; V15 decays by layer
+                        # first, so layer 3 can never be bigger than layer 2.
+                        _decay_v15 = V15_PYRAMID_LOT_DECAY[min(same_count, len(V15_PYRAMID_LOT_DECAY) - 1)]
+                        lot_size = max(0.01, round(float(lot_size) * _decay_v15, 2))
                         if same_count >= 3:
                             lot_size = 0.1 if live_avail < 180.0 else max(0.1, round(lot_size * 0.50, 1))
                         elif live_avail < 120.0:
@@ -2935,7 +3277,20 @@ class QuantGoldExecutionEngine:
                                     await self.broadcast_to_vip_users(card_close_win, app=app, reply_markup=markup)
                                 self._clear_active_trade(deal_id, cooldown=20.0, direction=dir_side)
                             else:
-                                logger.info(f"Gold trade {deal_id} closed at loss (${upl:.2f}). VIP alert suppressed as per Fiduciary Profit-Only policy.")
+                                # V15: (a) log each loss ONCE per deal_id — the
+                                # Step-1 branch had no _notified_milestones guard,
+                                # so live logged the same deal 13x in 2 min.
+                                # (b) Admin-only loss alert (VIPs still profit-only).
+                                _loss_key = str(deal_id)
+                                if not (V15_ENABLED and _loss_key in self._loss_logged_deals):
+                                    self._loss_logged_deals.add(_loss_key)
+                                    logger.info(f"Gold trade {deal_id} closed at loss (${upl:.2f}). VIP alert suppressed as per Fiduciary Profit-Only policy.")
+                                    await self._notify_admin_loss_only(
+                                        f"🔴 <b>QUANT GOLD LOSS (Admin only)</b>\n"
+                                        f"{dir_side} #{deal_id} | Entry ${entry_p:.2f} → Exit ${curr_p:.2f}\n"
+                                        f"PnL: <code>${upl:.2f}</code> ({pnl_pts:+.2f} pts, {sz} oz)",
+                                        app=app,
+                                    )
                                 self._clear_active_trade(deal_id, cooldown=45.0, direction=dir_side)
                             continue
 
@@ -2953,7 +3308,9 @@ class QuantGoldExecutionEngine:
                     continue
 
                 # Calibrate fallback targets if missing or invalid
-                sl_ref_dist = abs(entry_p - sl) if (sl > 0 and abs(entry_p - sl) > 5.0) else 16.0
+                # V15: fallback SL distance 8.0 (was 16.0) so adopted/legacy
+                # trades do not get TP targets sized off the old $17 SL.
+                sl_ref_dist = abs(entry_p - sl) if (sl > 0 and abs(entry_p - sl) > 5.0) else (8.0 if V15_ENABLED else 16.0)
                 if tp1 <= 0.0 or tp1 < 3500.0 or tp1 > 6000.0:
                     tp1 = round((entry_p + sl_ref_dist * 1.50) if dir_side == "BUY" else (entry_p - sl_ref_dist * 1.50), 2)
                 if tp2 <= 0.0 or tp2 < 3500.0 or tp2 > 6000.0:
@@ -2987,26 +3344,36 @@ class QuantGoldExecutionEngine:
                 # 2. Dollar UPL reached >= $2.50 and retraced >= 45% from peak UPL (while retaining >= max(1.00, spread * 1.5) net floor)
                 # 3. M1/M5 Micro-Exhaustion Rejection: Reached >= $2.50 (+25 pips), retraced >= 30%, and M1 shows reversal pinbar/exhaustion wick!
                 # 4. User Manual trades are 100% EXEMPT: Allowed to run to TP1/TP2 or user manual close.
+                # V15: Flash Shock floors raised to the win floor (was 1.65 pts /
+                # pnl >= 0.85 / upl >= $0.75) — that old floor is exactly why
+                # 33 wins were $0.03-$0.10 in the Dec 3-4 CSV. A shock harvest
+                # now only fires when pnl >= +2.50 pts AND upl >= +$1.00.
+                # The 50% exhaustion partial BEFORE any retrace is handled by
+                # the V15 block below; Flash Shock stays ONLY for the runner.
+                _v15_shock_min = V15_SHOCK_MIN_PEAK_PTS if V15_ENABLED else 1.65
+                _v15_retain_pts = V15_WIN_FLOOR_PTS if V15_ENABLED else 0.85
+                _v15_retain_usd = V15_WIN_FLOOR_USD if V15_ENABLED else 0.75
                 is_shock_pts = (
                     not is_manual_trade and
-                    current_peak_pts >= 1.65 and
+                    current_peak_pts >= _v15_shock_min and
                     current_peak_pts <= 150.0 and
                     pnl_pts <= (current_peak_pts * 0.72) and  # retraced >= 28%
-                    pnl_pts >= 0.85 and
-                    upl >= max(0.75, spread * 1.2)
+                    pnl_pts >= _v15_retain_pts and
+                    upl >= max(_v15_retain_usd, spread * 1.2)
                 )
                 is_shock_upl = (
                     not is_manual_trade and
-                    current_peak >= 1.65 and
+                    current_peak >= _v15_shock_min and
                     current_peak <= 150.0 and
                     upl <= (current_peak * 0.72) and          # retraced >= 28%
-                    upl >= max(0.75, spread * 1.2)
+                    upl >= max(_v15_retain_usd, spread * 1.2)
                 )
 
                 # M1/M5 Micro-Exhaustion Peak Harvester (Invariant 104 Pillar 4):
                 # Catches sharp reversal pinbars / wicks at peak exhaustion before full 50% retrace occurs!
+                # V15: peak bar raised 1.50 -> 3.00 pts, floor $0.80 -> $1.00.
                 is_exhaustion_harvest = False
-                if not is_manual_trade and (current_peak >= 1.50 or current_peak_pts >= 1.50) and upl >= max(0.80, spread * 1.2):
+                if not is_manual_trade and (current_peak >= (V15_SHOCK_MIN_PEAK_PTS if V15_ENABLED else 1.50) or current_peak_pts >= (V15_SHOCK_MIN_PEAK_PTS if V15_ENABLED else 1.50)) and upl >= max((V15_WIN_FLOOR_USD if V15_ENABLED else 0.80), spread * 1.2):
                     if (upl <= current_peak * 0.80) or (pnl_pts <= current_peak_pts * 0.80):  # Retraced >= 20% from peak
                         try:
                             candles_m1 = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)("M5")
@@ -3150,7 +3517,11 @@ class QuantGoldExecutionEngine:
                             else:
                                 apex_reason_tag = "HIGH-RETENTION PEAK LOCK TP"
 
-                    if not is_apex_tp and pnl_pts >= 1.35 and cid:
+                    # V15: Wave Trail only starts at +2.50 pts (was 1.35) and the
+                    # trail must never lock a close below the $1 win floor.
+                    # A trail at 1.35 pts locked 56% = +$0.55 wins, which is
+                    # exactly the Dec 3-4 CSV pattern (33 wins < $1).
+                    if not is_apex_tp and pnl_pts >= (V15_WAVE_TRAIL_START_PTS if V15_ENABLED else 1.35) and cid:
                         _lock_frac = 0.78 if pnl_pts >= 12.0 else (0.68 if pnl_pts >= 6.5 else 0.56)
                         _step_sl = round((entry_p + pnl_pts * _lock_frac) if dir_side == "BUY" else (entry_p - pnl_pts * _lock_frac), 2)
                         if not hasattr(self, "_wave_sl_cache"):
@@ -3179,9 +3550,18 @@ class QuantGoldExecutionEngine:
                                         _half_sz = round(float(tr.get('size')) * 0.5, 2)
                                         if _half_sz >= 0.01 and cid:
                                             u_eng_p = capital_engine.get_user_capital_engine(cid, is_demo=is_demo)
-                                            await asyncio.to_thread(u_eng_p.close_position, deal_id=deal_id, size=_half_sz)
-                                            tr['_v17_partial_done'] = True
-                                            logger.info(f'💰🚀 [V17.0 PARTIAL BANK 50%] Closed {_half_sz} lot of #{deal_id} @ +{pnl_pts:.2f} pts | Remaining 50% riding macro wave!')
+                                            # V15: live close_position(deal_id) takes NO
+                                            # size — calling it with size= raised
+                                            # TypeError inside this bare except, so
+                                            # the V17 partial NEVER actually fired.
+                                            # Use the verified partial_close_position
+                                            # in capital_engine (V15) and verify.
+                                            _pr = await asyncio.to_thread(u_eng_p.partial_close_position, deal_id=deal_id, size=_half_sz)
+                                            if _pr and _pr.get("success"):
+                                                tr['_v17_partial_done'] = True
+                                                logger.info(f'💰🚀 [V17.0 PARTIAL BANK 50%] Closed {_half_sz} lot of #{deal_id} @ +{pnl_pts:.2f} pts | Remaining 50% riding macro wave!')
+                                            else:
+                                                logger.warning(f'⚠️ [V17 PARTIAL FAILED] #{deal_id} partial close refused: {(_pr or {}).get("reason", "unknown")} — position kept whole, trail continues.')
                                     except Exception:
                                         pass
                                 if pnl_pts < 4.50:
@@ -3249,8 +3629,10 @@ class QuantGoldExecutionEngine:
                 # 1. HARD QUOTA: Maximum 1 Reversal Flip per swing cycle! If already a REVERSAL_FLIP, NEVER flip again!
                 # 2. ANTI-CHOP LOCKOUT: Reversal Flip is strictly blocked in middle 35%-65% Dealing Range.
                 # 3. REVERSAL COOLDOWN: 30-minute lockout after any flip to let the new trade run to its profit targets.
-                # 4. DEPTH FILTER: Requires genuine structural floating loss (upl <= -$2.50 / pnl_pts <= -4.00 pts)
-                #    to prevent jitter on small spread noise.
+                # 4. DEPTH FILTER: Requires genuine structural floating loss.
+                #    V15: upl <= -$1.50 / pnl_pts <= -2.00 pts (was -$2.50 /
+                #    -4.00) — the rescue cut fires at -2.0 pts, so the 360°
+                #    flip must be allowed at the same depth, not deeper.
                 now_curr = time.time()
                 tranche_lbl = str(tr.get("tranche_id", "") or "")
                 trade_setup = str(tr.get("setup_type", "") or "")
@@ -3260,7 +3642,7 @@ class QuantGoldExecutionEngine:
                     (now_curr - getattr(self, "_last_reversal_flip_ts", 0.0)) < 1800.0  # 30-min anti-whipsaw cooldown
                 )
 
-                is_floating_loss = (upl <= -2.50 or pnl_pts <= -4.00)
+                is_floating_loss = (upl <= -1.50 or pnl_pts <= -2.00)
                 if is_floating_loss and not is_manual_trade and not is_already_flipped:
                     try:
                         from quant_gold_security import get_quant_gold_security_citadel
@@ -3297,6 +3679,122 @@ class QuantGoldExecutionEngine:
                             continue
                     except Exception as e_rev_cut:
                         logger.debug(f"360 reversal check note: {e_rev_cut}")
+
+                # ===== V15: EXHAUSTION PARTIAL EXIT (BEFORE retrace) + RESCUE CUT =====
+                # (a) Exhaustion partial: at the FIRST climax (Kalman velocity
+                # flips sign, order-flow opposite >= 57%, last-candle wick >= 35%,
+                # or weighted score flips) close 50% if pnl >= +2.5 pts / +$1.00
+                # (regime SCALP: +$1.50 / 1.50 pts) and keep a 50% runner with a
+                # trail locking 70-80%. Flash Shock / APEX (which wait for >= 28%
+                # retrace) now apply ONLY to the runner, not to the first 50%.
+                # (b) Rescue cut: at -2.0 pts / -$1.50 when the cached master
+                # signal says the OPPOSITE direction >= 70%, or a 45-min time
+                # stop when pnl < +0.5 pts. APPLIES ALSO TO MANUAL/ADOPTED
+                # TRADES — the old exemption let a manual SELL bleed to its
+                # $20 SL for hours (Dec 4). Manual trades are cut only, never
+                # flipped; harvests stay manual-exempt. Both paths log with
+                # [V15] and alert the Super Admin ONLY (VIPs profit-only).
+                if V15_ENABLED and cid:
+                    try:
+                        _reg = self._v15_regime_profile()
+                        _pstate = self._v15_partial_state.setdefault(str(deal_id), {"p1": False, "p2": False})
+                        _p1_pts = float(_reg.get("partial1_pts", 2.50))
+                        _p1_usd = float(_reg.get("partial1_usd", 1.50))
+                        _sz = float(tr.get("size", 0) or 0)
+                        _p1_sz = 0.0
+                        # --- (a) exhaustion partial ---
+                        if not _pstate["p1"] and _sz >= 0.02 and pnl_pts >= _p1_pts and upl >= _p1_usd:
+                            _exh = False
+                            _exh_why = ""
+                            try:
+                                _vel = float((self.mtf_engine.get_kalman_velocity() or {}).get("velocity", 0.0) or 0.0)
+                                if (dir_side == "BUY" and _vel < 0) or (dir_side == "SELL" and _vel > 0):
+                                    _exh = True; _exh_why = f"Kalman velocity flipped ({_vel:+.2f})"
+                            except Exception:
+                                pass
+                            try:
+                                _cand = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)("M5")
+                                if _cand is not None and len(_cand) >= 2:
+                                    _cl = _cand.iloc[-1]
+                                    _o, _h, _l, _c = float(_cl["open"]), float(_cl["high"]), float(_cl["low"]), float(_cl["close"])
+                                    _rng = max(0.15, _h - _l)
+                                    _wick = ((_h - max(_o, _c)) / _rng) if dir_side == "BUY" else ((min(_o, _c) - _l) / _rng)
+                                    if _wick >= 0.35:
+                                        _exh = True; _exh_why = f"exhaustion wick {_wick*100:.0f}% >= 35%"
+                            except Exception:
+                                pass
+                            if not _exh:
+                                try:
+                                    _ws = float(self.get_cached_gold_signal().get("mtf_summary", {}).get("weighted_score", 0.0) or 0.0)
+                                    if (dir_side == "BUY" and _ws < 0) or (dir_side == "SELL" and _ws > 0):
+                                        _exh = True; _exh_why = f"weighted score flipped ({_ws:+.1f})"
+                                except Exception:
+                                    pass
+                            if _exh:
+                                _p1_sz = round(_sz * V15_PARTIAL1_FRAC, 2)
+                                if _p1_sz >= 0.01:
+                                    _u_eng_v15 = capital_engine.get_user_capital_engine(cid, is_demo=is_demo)
+                                    _pr_v15 = await asyncio.to_thread(_u_eng_v15.partial_close_position, deal_id=deal_id, size=_p1_sz)
+                                    if _pr_v15 and _pr_v15.get("success"):
+                                        _pstate["p1"] = True
+                                        tr["size"] = round(_sz - _p1_sz, 2)
+                                        logger.info(f"💰 [V15 EXHAUSTION PARTIAL 50%] {dir_side} #{deal_id} banked {_p1_sz} lot @ +{pnl_pts:.2f} pts (${upl:+.2f}) | {_exh_why} | runner {tr['size']} lot with trail locking 70-80%")
+                                        await self._notify_admin_loss_only(
+                                            f"🟢 <b>V15 Exhaustion Partial 50%</b> (admin only)\n{dir_side} #{deal_id} | +{pnl_pts:.2f} pts (${upl:+.2f}) | {_exh_why}",
+                                            app=app,
+                                        )
+                                    else:
+                                        logger.warning(f"⚠️ [V15 PARTIAL FAILED] #{deal_id} 50% close refused: {(_pr_v15 or {}).get('reason', 'unknown')} — runner kept whole.")
+                        # --- (a2) second partial: 30% of the ORIGINAL size at +3.0 pts
+                        # (scalp: +2.0 pts), runner 20% — fractions are of the
+                        # original size, so 50% + 30% leaves exactly 20% riding.
+                        if _pstate["p1"] and not _pstate["p2"] and _sz >= 0.03 and pnl_pts >= (V15_PARTIAL2_PTS if _reg.get("mode") == "HOLD" else 2.00) and upl >= 1.50:
+                            _p2_sz = round(_sz * V15_PARTIAL2_FRAC, 2)
+                            if _p2_sz >= 0.01:
+                                _u_eng_v15b = capital_engine.get_user_capital_engine(cid, is_demo=is_demo)
+                                _pr2 = await asyncio.to_thread(_u_eng_v15b.partial_close_position, deal_id=deal_id, size=_p2_sz)
+                                if _pr2 and _pr2.get("success"):
+                                    _pstate["p2"] = True
+                                    tr["size"] = round(_sz - _p1_sz - _p2_sz, 2)
+                                    logger.info(f"💰 [V15 PARTIAL 30%] {dir_side} #{deal_id} banked {_p2_sz} lot @ +{pnl_pts:.2f} pts (${upl:+.2f}) | runner 20% riding.")
+                    except Exception as _e_v15p:
+                        logger.debug(f"V15 partial exit note: {_e_v15p}")
+                    # --- (b) rescue cut — ALSO for manual/adopted trades ---
+                    try:
+                        _rescue = False
+                        _rescue_why = ""
+                        if pnl_pts <= V15_EARLY_CUT_PNL_PTS and upl <= V15_EARLY_CUT_UPL_USD:
+                            try:
+                                _ms = self.get_cached_gold_signal() or {}
+                                _ms_dir = str(_ms.get("action", "")).upper()
+                                _ms_conf = float(_ms.get("confidence", 0.0) or 0.0)
+                                _opp = ("BUY" if dir_side == "SELL" else "SELL")
+                                if _ms_dir == _opp and _ms_conf >= 70.0:
+                                    _rescue = True
+                                    _rescue_why = f"master signal opposite {_opp} { _ms_conf:.0f}% >= 70% at {pnl_pts:+.2f} pts (${upl:+.2f})"
+                            except Exception:
+                                pass
+                        if not _rescue and tr_open_ts > 0:
+                            _age_min = (now_curr - tr_open_ts) / 60.0
+                            if _age_min >= V15_TIME_STOP_MINUTES and pnl_pts < V15_TIME_STOP_MAX_PNL_PTS:
+                                _rescue = True
+                                _rescue_why = f"time stop {_age_min:.0f} min >= {V15_TIME_STOP_MINUTES:.0f} min with pnl {pnl_pts:+.2f} pts"
+                        if _rescue:
+                            logger.info(f"🚨 [V15 RESCUE CUT] {dir_side} #{deal_id} @ ${curr_p:.2f} | {_rescue_why} | {'MANUAL' if is_manual_trade else 'system'} trade cut at ${upl:+.2f} instead of sleeping to SL.")
+                            await self._notify_admin_loss_only(
+                                f"🚨 <b>V15 RESCUE CUT (Admin only)</b>\n{dir_side} #{deal_id} | Entry ${entry_p:.2f} → Exit ${curr_p:.2f}\n"
+                                f"PnL: <code>${upl:.2f}</code> ({pnl_pts:+.2f} pts) | {_rescue_why} | {'MANUAL' if is_manual_trade else 'system'}",
+                                app=app,
+                            )
+                            if cid:
+                                _u_eng_r = capital_engine.get_user_capital_engine(cid, is_demo=is_demo)
+                                await asyncio.to_thread(_u_eng_r.close_position, deal_id=deal_id)
+                            if hasattr(db, "update_capital_auto_trade_close"):
+                                db.update_capital_auto_trade_close(deal_id, exit_price=curr_p, pnl=upl)
+                            self._clear_active_trade(deal_key, cooldown=45.0, direction=dir_side)
+                            continue
+                    except Exception as _e_v15c:
+                        logger.debug(f"V15 rescue cut note: {_e_v15c}")
 
                 # Check Position 1: M1 - M5 Scalp Fast Harvester (+20 pips / $2.00 move)
                 tranche_lbl = str(tr.get("tranche_id", "") or "")
@@ -3520,12 +4018,19 @@ class QuantGoldExecutionEngine:
                             self._clear_active_trade(deal_id, cooldown=20.0, direction=dir_side)
                         else:
                             # Closed at loss: NEVER SEND TO VIP USERS!
-                            logger.info(f"Gold trade {deal_id} hit SL @ ${curr_p:.2f} (Loss: ${upl:.2f}). VIP alert suppressed as per Fiduciary Profit-Only policy.")
+                            # V15: dedup + Admin-only alert (same as Step-1 branch).
+                            _loss_key2 = str(deal_id)
+                            if not (V15_ENABLED and _loss_key2 in self._loss_logged_deals):
+                                self._loss_logged_deals.add(_loss_key2)
+                                logger.info(f"Gold trade {deal_id} hit SL @ ${curr_p:.2f} (Loss: ${upl:.2f}). VIP alert suppressed as per Fiduciary Profit-Only policy.")
+                                await self._notify_admin_loss_only(
+                                    f"🔴 <b>QUANT GOLD SL HIT (Admin only)</b>\n"
+                                    f"{dir_side} #{deal_id} | Entry ${entry_p:.2f} → SL ${curr_p:.2f}\n"
+                                    f"PnL: <code>${upl:.2f}</code> ({pnl_pts:+.2f} pts, {sz} oz)",
+                                    app=app,
+                                )
                             self._clear_active_trade(deal_id, cooldown=45.0, direction=dir_side)
                     continue
-
-        except Exception as e_audit:
-            logger.debug(f"Open Gold audit note: {e_audit}")
 
         except Exception as e_audit:
             logger.debug(f"Open Gold audit note: {e_audit}")

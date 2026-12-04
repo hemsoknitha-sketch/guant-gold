@@ -1735,10 +1735,15 @@ class CapitalComEngine:
         spread = float(market_info.get("spread", 0.0) or 0.0)
         current_bid = float(market_info.get("bid", 0.0) or 0.0)
         effective_max_spread = max_allowed_spread
+        # V15: GOLD spread cap is $3.00 (was $0.85) — this is the LAST LINE of
+        # defence only. The tier logic (confidence / macro alignment /
+        # target >= 2*spread + $1, or >= $7 at $1.80-$3.00) is enforced in
+        # execution_engine._v15_spread_tier before any order is placed.
+        # Above $3.00 nothing may open, whatever the tier says.
         if effective_max_spread is None:
             up_epic = resolved_epic.upper()
             if "GOLD" in up_epic or "XAU" in up_epic:
-                effective_max_spread = 0.85
+                effective_max_spread = 3.00
             elif "US100" in up_epic or "NAS100" in up_epic:
                 effective_max_spread = 2.80
             elif "US500" in up_epic or "SPX" in up_epic:
@@ -1811,19 +1816,37 @@ class CapitalComEngine:
                     if req_margin > 0 and avail_cash < req_margin:
                         is_sa_caller = (getattr(self, "custom_chat_id", None) == SUPER_ADMIN_ID or 
                                         str(getattr(self, "account_id", "")) in ["216890638652757188", "329832717876539678", "1612591526"])
-                        if is_sa_caller:
-                            if float(avail_bal or 0.0) < 50.0 and float(size) > 0.10:
-                                logger.info(f"🛡️ [V13.2 LOT CLAMP] Clamping Super Admin size {size} -> 0.10 lot (Avail ${float(avail_bal or 0.0):.2f} < $50)")
-                                size = 0.10
-                            logger.info(f"👑 [SUPER ADMIN MARGIN BYPASS] Required margin ${req_margin:,.2f} > Avail ${avail_cash:,.2f}. Proceeding without local pre-flight margin block for Super Admin!")
-                        else:
-                            logger.warning(f"🛡️ [MARGIN PRE-FLIGHT] Order blocked for {resolved_epic}: Required margin ${req_margin:,.2f} exceeds available cash ${avail_cash:,.2f}.")
-                            return {
-                                "success": False,
-                                "error": f"RC_NOT_ENOUGH_MARGIN: Required ${req_margin:,.2f} > Avail ${avail_cash:,.2f}",
-                                "required_margin": req_margin,
-                                "available_cash": avail_cash
-                            }
+                        # V15 (adopted from V13, never deployed): the Super Admin
+                        # margin bypass is REMOVED. An order that cannot be
+                        # margined must not be placed on a $30 account — the
+                        # bypass let oversized orders through and the broker
+                        # rejected them (or worse, margined them and forced a
+                        # liquidation). Instead: auto-size DOWN to what the
+                        # available cash can margin, or BLOCK if even the
+                        # minimum size cannot be margined. The live V13.2 lot
+                        # clamp (0.10 lot when equity < $50) is preserved and
+                        # applied FIRST, before the auto-size-down.
+                        _clamp_applied = False
+                        if float(avail_bal or 0.0) < 50.0 and float(size) > 0.10:
+                            logger.info(f"🛡️ [V13.2 LOT CLAMP] Clamping size {size} -> 0.10 lot (Avail ${float(avail_bal or 0.0):.2f} < $50)")
+                            size = 0.10
+                            _clamp_applied = True
+                            req_margin = ref_px * size * m_factor
+                        if req_margin > 0 and avail_cash < req_margin:
+                            _afford = (avail_cash / (ref_px * m_factor)) if (ref_px > 0 and m_factor > 0) else 0.0
+                            _afford = max(0.0, min(float(size), _afford))
+                            _down = round(_afford, 2)
+                            if _down >= float(min_size or 0.01):
+                                logger.info(f"🛡️ [V15 MARGIN AUTO-SIZE-DOWN] Required margin ${req_margin:,.2f} > Avail ${avail_cash:,.2f}. Size {size} -> {_down} (no bypass).")
+                                size = _down
+                            else:
+                                logger.warning(f"🛡️ [V15 MARGIN BLOCK] Order blocked for {resolved_epic}: Required margin ${req_margin:,.2f} exceeds available cash ${avail_cash:,.2f} and even min size {min_size} cannot be margined (affords {_afford:.3f}).")
+                                return {
+                                    "success": False,
+                                    "error": f"RC_NOT_ENOUGH_MARGIN: Required ${req_margin:,.2f} > Avail ${avail_cash:,.2f} (V15: no margin bypass; auto-size-down impossible)",
+                                    "required_margin": req_margin,
+                                    "available_cash": avail_cash
+                                }
             except Exception as e_bal:
                 logger.debug(f"Balance check error in place_position: {e_bal}")
 
@@ -2081,6 +2104,84 @@ class CapitalComEngine:
         except Exception as e:
             return {"success": False, "error": str(e)}
 
+    def partial_close_position(self, deal_id: str, size: float) -> Dict[str, Any]:
+        """V15: close PART of a position (50% exhaustion partial, 30% second
+        partial, V17 partial bank).
+
+        WHY THIS EXISTS: the live V17 code called
+        ``close_position(deal_id=..., size=...)``, but ``close_position``
+        takes NO size parameter — that call raised TypeError inside a bare
+        ``except: pass`` and silently never worked, so no partial ever fired.
+        Capital.com's API is ``DELETE /api/v1/positions/{dealId}`` and its
+        docs describe it as full-row only; on hedging accounts partial closes
+        are NOT supported, on netting accounts they are emulated via an
+        opposite-direction order. This method therefore:
+          1. Attempts DELETE with a JSON body ``{"size": <size>}`` and also
+             tries the query form ``?size=<size>`` as a fallback.
+          2. VERIFIES by re-fetching open positions: success is only reported
+             when the position's remaining size actually dropped by the
+             requested amount (within 0.005). A 200 that did NOT reduce the
+             size is reported as FAILED, never as success.
+          3. NEVER does an automatic close+reopen to emulate a partial — that
+             would realise the spread twice and could leave the runner
+             unprotected. If the broker refuses, the caller keeps the whole
+             position and the trail continues.
+        DEMO TEST ITEM #1: this is the one unverified broker behaviour in V15.
+        On DEMO, open a 0.02 lot, call this with 0.01, and check the remaining
+        size is 0.01 before trusting any V15 partial.
+        """
+        if not self.ensure_session():
+            err_detail = self.last_auth_error or "Unable to establish valid session."
+            return {"success": False, "error": f"Unable to establish valid session: {err_detail}"}
+        try:
+            size = float(size or 0.0)
+        except Exception:
+            return {"success": False, "error": f"Invalid partial size {size!r}"}
+        if size < 0.01:
+            return {"success": False, "error": f"Partial size {size} below minimum 0.01"}
+
+        def _open_size() -> Optional[float]:
+            try:
+                _pos = self.get_open_positions() or []
+                for _p in _pos:
+                    _d = _p.get("position", _p) if isinstance(_p, dict) else {}
+                    if str(_d.get("dealId") or _d.get("deal_id") or "") == str(deal_id):
+                        return float(_d.get("size") or _d.get("dealSize") or 0.0)
+            except Exception:
+                pass
+            return None
+
+        _before = _open_size()
+        url = f"{self.base_url}/positions/{deal_id}"
+        _last_err = "unknown"
+        for _attempt in ("body", "query"):
+            try:
+                if _attempt == "body":
+                    res = self.session.delete(url, headers=self.get_auth_headers(), json={"size": round(size, 2)}, timeout=10)
+                else:
+                    res = self.session.delete(f"{url}?size={round(size, 2)}", headers=self.get_auth_headers(), timeout=10)
+                if res.status_code == 200:
+                    self._record_response(res)
+                    _after = _open_size()
+                    if _after is None:
+                        # Position gone entirely: the broker closed the whole
+                        # row instead of a partial. Report it honestly — the
+                        # caller must NOT treat this as a 50% bank.
+                        return {"success": False, "error": "PARTIAL_UNSUPPORTED_FULL_CLOSE", "deal_id": deal_id, "closed_size": _before}
+                    if _before is not None and (_before - _after) >= (size - 0.005):
+                        logger.info(f"Partial close OK: {deal_id} {size} lot closed, remaining {_after} lot (was {_before}).")
+                        return {"success": True, "deal_id": deal_id, "closed_size": size, "remaining_size": _after}
+                    _last_err = f"Broker returned 200 but size did not drop (before={_before}, after={_after}, wanted {size})"
+                    logger.warning(f"⚠️ [V15 PARTIAL VERIFY FAIL] {deal_id}: {_last_err}")
+                    return {"success": False, "error": _last_err, "deal_id": deal_id}
+                else:
+                    _err_data = res.json() if res.content else {}
+                    _last_err = str(_err_data.get("errorCode") or _err_data.get("error") or f"HTTP {res.status_code}: {res.text}")
+            except Exception as _e_pc:
+                _last_err = str(_e_pc)
+        logger.warning(f"⚠️ [V15 PARTIAL FAILED] {deal_id} size {size}: {_last_err} — position kept whole, trail continues.")
+        return {"success": False, "error": f"Partial close refused: {_last_err}", "deal_id": deal_id}
+
     def place_working_order(
         self,
         epic: str,
@@ -2150,10 +2251,11 @@ class CapitalComEngine:
         spread = float(market_info.get("spread", 0.0) or 0.0)
         current_bid = float(market_info.get("bid", 0.0) or 0.0)
         effective_max_spread = max_allowed_spread
+        # V15: GOLD working-order spread cap $3.00 (was $0.85), same as place_position.
         if effective_max_spread is None:
             up_epic = resolved_epic.upper()
             if "GOLD" in up_epic or "XAU" in up_epic:
-                effective_max_spread = 0.85
+                effective_max_spread = 3.00
             elif "US100" in up_epic or "NAS100" in up_epic:
                 effective_max_spread = 2.80
             elif "US500" in up_epic or "SPX" in up_epic:

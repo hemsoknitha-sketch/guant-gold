@@ -1292,3 +1292,28 @@ def get_active_post_event_details() -> Optional[Dict[str, Any]]:
         return bo_info
     return None
 
+
+
+# ===== V15 (2026-12-04): post-news reaction window helper =====
+def get_v15_post_news_window() -> Dict[str, Any]:
+    """V15: returns the post-news reaction window state for the engine.
+
+    {"active": bool, "seconds_since": float, "event_name": str,
+     "reason": str}. Active only inside the POST_EVENT phase and within
+    60 seconds of the release. The 30-min PRE_EVENT no-new-entry blackout
+    is unchanged (see check_red_folder_blackout). The live
+    post_news_scalp_harvester 150s freeze is NOT deleted by this helper;
+    the engine additionally requires live spread <= $1.80 before it acts
+    on a 0-60s reaction.
+    """
+    try:
+        bo = check_red_folder_blackout() or {}
+        if str(bo.get("phase", "")).upper() != "POST_EVENT":
+            return {"active": False, "seconds_since": -1.0, "event_name": "", "reason": f"phase {bo.get('phase', 'NORMAL')}"}
+        since_min = float(bo.get("minutes_since", 99.0) or 99.0)
+        secs = since_min * 60.0
+        if secs <= 60.0:
+            return {"active": True, "seconds_since": round(secs, 1), "event_name": str(bo.get("event_name", "")), "reason": "POST_EVENT within 60s"}
+        return {"active": False, "seconds_since": round(secs, 1), "event_name": str(bo.get("event_name", "")), "reason": "POST_EVENT older than 60s"}
+    except Exception as e:
+        return {"active": False, "seconds_since": -1.0, "event_name": "", "reason": f"check failed: {e}"}

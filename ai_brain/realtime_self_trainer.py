@@ -20,7 +20,11 @@ class RealtimeSelfTrainer:
         self.recent_outcomes = deque(maxlen=40)
         self.mistake_zones = deque(maxlen=25)  # (ts, direction, entry_price, exit_price, pnl_pts, reason)
         self.setup_stats: Dict[str, Dict[str, float]] = {}
-        self.adaptive_apex_min_pts: float = 1.65
+        # V15 (adopted from V13, never deployed): APEX floor 3.50 pts (was 1.65).
+        # The old trainer LEARNED the wrong lesson: after a missed peak it
+        # tightened APEX to 1.30 pts, which is why every win was harvested at
+        # ~$0.55 while losses ran to a $17 SL. Floor 3.00, cap 3.80.
+        self.adaptive_apex_min_pts: float = 3.50
         self.adaptive_retention_ratio: float = 0.78
 
     def record_trade_outcome(
@@ -48,17 +52,19 @@ class RealtimeSelfTrainer:
             st["losses"] += 1.0
             self.mistake_zones.append((now, dir_u, ep, xp, pnl_pts, "LOSS_AVOIDANCE"))
             lesson = f"LEARNED_LOSS_LOCKOUT({dir_u}@${ep:.2f}, {pnl_pts:+.2f}pts)"
-        elif pk >= 1.80 and pnl_pts <= 0.65:
-            # Had +1.80+ pts profit at top/bottom, but gave it back to BE/small floor -> tighten Apex TP immediately!
+        elif pk >= 3.50 and pnl_pts <= 1.50:
+            # Had +3.50+ pts profit at top/bottom, but gave it back to BE/small floor -> tighten Apex TP immediately!
+            # V15: floor is 3.00 pts (was 1.30) — never re-learn the $0.55 harvest.
             st["losses"] += 0.5
             self.mistake_zones.append((now, dir_u, ep, xp, pnl_pts, "MISSED_APEX_BE_SLIP"))
-            self.adaptive_apex_min_pts = max(1.30, round(self.adaptive_apex_min_pts - 0.15, 2))
+            self.adaptive_apex_min_pts = max(3.00, round(self.adaptive_apex_min_pts - 0.15, 2))
             self.adaptive_retention_ratio = min(0.86, round(self.adaptive_retention_ratio + 0.03, 2))
             lesson = f"LEARNED_FASTER_APEX_TP(min_pts->{self.adaptive_apex_min_pts:.2f}, ret->{self.adaptive_retention_ratio:.2f})"
         else:
             st["wins"] += 1.0
             # Gradually relax back toward balanced target after clean harvests
-            self.adaptive_apex_min_pts = min(1.85, round(self.adaptive_apex_min_pts + 0.04, 2))
+            # V15: cap 3.80 (was 1.85), floor stays >= 3.00.
+            self.adaptive_apex_min_pts = min(3.80, round(self.adaptive_apex_min_pts + 0.04, 2))
             self.adaptive_retention_ratio = max(0.76, round(self.adaptive_retention_ratio - 0.01, 2))
 
         self.recent_outcomes.append({

@@ -8,7 +8,7 @@ Global Spot Gold (XAUUSD / COMEX / Capital.com) Real-Time 24/5 Market Clock
 """
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Optional, Dict, Any
 
 try:
     from zoneinfo import ZoneInfo
@@ -105,3 +105,21 @@ def get_gold_market_state(now_utc: Optional[datetime] = None) -> GoldMarketState
 
 def is_gold_market_open(now_utc: Optional[datetime] = None) -> bool:
     return get_gold_market_state(now_utc).is_open
+
+# ===== V15 (2026-12-04): session regime profile (short-vs-hold) =====
+def get_v15_session_profile(now_utc: Optional[datetime] = None) -> Dict[str, Any]:
+    """V15: session -> scalp-vs-hold profile for the engine.
+
+    Asia / chop sessions = SCALP (partial 50% at +1.50 pts / +$1.00, never
+    chase a runner). London / London-NY overlap / New York = HOLD (partial
+    50% at +2.50 pts / +$1.50, runner to $3-5+). Falls back to the
+    hour-based NY mapping if the clock state cannot be read.
+    """
+    try:
+        st = get_gold_market_state(now_utc)
+        session = str(getattr(st, "session_name", "") or "ASIA_SYDNEY_TOKYO")
+    except Exception:
+        session = "ASIA_SYDNEY_TOKYO"
+    if session in ("LONDON_NY_OVERLAP", "LONDON", "NEW_YORK"):
+        return {"session": session, "mode": "HOLD", "partial1_pts": 2.50, "partial1_usd": 1.50, "hold_target_pts": 5.00}
+    return {"session": session, "mode": "SCALP", "partial1_pts": 1.50, "partial1_usd": 1.00, "hold_target_pts": 2.00}
