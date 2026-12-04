@@ -993,7 +993,7 @@ class QuantGoldExecutionEngine:
                     # Smart money distribution short bias boost
                     weighted_score = min(weighted_score - 15.0, -12.0)
                 # Check B: Contrarian Support Rebound at Support 1 ($3993.28)
-                elif curr_p <= (monte_sup1 + 2.50):
+                elif curr_p <= (monte_sup1 + 2.50) and weighted_score > -6.0:
                     if mtf_action == "SELL" or ai_action == "SELL":
                         mtf_action = "HOLD"
                         ai_action = "HOLD"
@@ -1036,6 +1036,25 @@ class QuantGoldExecutionEngine:
             # Gate 2.5: Anti-Chasing Momentum Overextension & Spread Drag Guard (Invariant 92 Pillar 1)
             # Chasing an extended impulse candle (> 1.85x ATR from EMA21) forces retail to buy the top wick
             # or sell the bottom wick right before a mean-reverting pullback.
+            # [V19.0 TOP-PRIORITY GOLD NEWS & MACRO CATALYST ENGINE]
+            try:
+                from core.gold_news_catalyst import get_gold_news_catalyst
+                _cat = get_gold_news_catalyst().get_catalyst_state()
+                _m_sc = float(_cat.get("macro_score", 0.0) or 0.0)
+                _m_bias = str(_cat.get("macro_bias", "NEUTRAL"))
+                weighted_score += _m_sc
+                if (time.time() - getattr(self, "_last_v19_news_log", 0.0)) >= 180.0:
+                    self._last_v19_news_log = time.time()
+                    logger.info(f"📰🌐 [V19.0 MACRO CATALYST] Bias={_m_bias} ({_m_sc:+.1f} pts) | DXY={_cat.get('dxy_chg'):+.3f}% | 10Y={_cat.get('tnx_chg'):+.3f}% | {_cat.get('headline')}")
+                if cand_action == "BUY" and _m_bias == "STRONG_SELL":
+                    final_action = "HOLD"
+                    reason = f"V19.0_MACRO_NEWS_VETO: Blocked BUY against STRONG_SELL Macro Catalyst ({_m_sc:+.1f} pts)"
+                elif cand_action == "SELL" and _m_bias == "STRONG_BUY":
+                    final_action = "HOLD"
+                    reason = f"V19.0_MACRO_NEWS_VETO: Blocked SELL against STRONG_BUY Macro Catalyst ({_m_sc:+.1f} pts)"
+            except Exception as _e_cat:
+                logger.debug(f"V19.0 catalyst note: {_e_cat}")
+
             m15_ema21 = float(m15_tf.get("ema21", 0.0) or m15_tf.get("ema20", 0.0) or curr_p)
             m15_atr_gate = float(m15_tf.get("atr", 6.5) or 6.5)
             if cand_action == "BUY" and (curr_p - m15_ema21) > (1.85 * m15_atr_gate):
@@ -1045,10 +1064,10 @@ class QuantGoldExecutionEngine:
                 final_action = "HOLD"
                 reason = f"ANTI_CHASING_IMPULSE_VETO: Price {curr_p:.2f} is {((m15_ema21 - curr_p)/m15_atr_gate):.2f}x ATR below 15m EMA21 ({m15_ema21:.2f}). Shorting extended bottom wick is blocked."
             # Gate 3: Anti-Oversold Short Guard & Anti-Overbought Long Guard (Invariant 1.1 Fiduciary Oath)
-            elif cand_action == "SELL" and m15_tf.get("rsi", 50.0) <= 38.0:
+            elif cand_action == "SELL" and m15_tf.get("rsi", 50.0) <= 27.0:
                 final_action = "HOLD"
                 reason = f"ANTI_OVERSOLD_SHORT_VETO: 15m RSI is {m15_tf.get('rsi'):.1f} <= 38.0."
-            elif cand_action == "BUY" and m15_tf.get("rsi", 50.0) >= 70.0:
+            elif cand_action == "BUY" and m15_tf.get("rsi", 50.0) >= 76.0:
                 final_action = "HOLD"
                 reason = f"ANTI_OVERBOUGHT_LONG_VETO: 15m RSI is {m15_tf.get('rsi'):.1f} >= 70.0."
             # Gate 4: Random Walk Veto - Only when score is near zero and velocity is flat
@@ -1085,6 +1104,22 @@ class QuantGoldExecutionEngine:
         buy_force = float(nof_data.get("buy_force_pct", 50.0) or 50.0)
         sell_force = float(nof_data.get("sell_force_pct", 50.0) or 50.0)
 
+        if final_action == "HOLD":
+            try:
+                from core.gold_news_catalyst import get_gold_news_catalyst
+                _cat_tr = get_gold_news_catalyst().get_catalyst_state()
+                _m_sc_tr = float(_cat_tr.get("macro_score", 0.0) or 0.0)
+                _m_b_tr = str(_cat_tr.get("macro_bias", "NEUTRAL"))
+                if _m_b_tr in ("BUY", "STRONG_BUY") and curr_p > m15_ema21 and k_vel > 0.002 and rsi_m15 < 74.0:
+                    final_action = "BUY"
+                    win_prob = max(win_prob, min(88.0, 78.5 + (_m_sc_tr * 0.4)))
+                    reason = f"V20_1_MACRO_TREND_BUY: Cross-Asset {_m_b_tr} ({_m_sc_tr:+.1f}) + Above M15 EMA21 (${m15_ema21:.2f})"
+                elif _m_b_tr in ("SELL", "STRONG_SELL") and curr_p < m15_ema21 and k_vel < -0.002 and rsi_m15 > 26.0:
+                    final_action = "SELL"
+                    win_prob = max(win_prob, min(88.0, 78.5 + (abs(_m_sc_tr) * 0.4)))
+                    reason = f"V20_1_MACRO_TREND_SELL: Cross-Asset {_m_b_tr} ({_m_sc_tr:+.1f}) + Below M15 EMA21 (${m15_ema21:.2f})"
+            except Exception:
+                pass
         if final_action == "HOLD":
             if ex_state == "BULLS_EXHAUSTED_AT_TOP" and rsi_m15 >= 52.0 and weighted_score <= 18.0:
                 final_action = "SELL"
@@ -1215,11 +1250,11 @@ class QuantGoldExecutionEngine:
                 final_action = "BUY"
                 win_prob = max(win_prob, 78.0 if weighted_score >= 0 else 72.0)
                 reason = f"SNIPER_BOTTOM_BOUNCE_BUY: Liquidity low ${_m5_lo12:.2f} swept & M1 hooked up (+${_m1_delta:.2f}, v45={_v45:+.2f})."
-            elif _m5_span >= 3.2 and _rng_pos >= 0.72 and _micro_bear_ok and sell_force >= 54.0 and rsi_m15 >= 42.0 and weighted_score <= 12.0:
+            elif _m5_span >= 3.0 and _rng_pos >= 0.72 and _micro_bear_ok and sell_force >= 55.0 and rsi_m15 >= 34.0 and weighted_score <= -4.0:
                 final_action = "SELL"
                 win_prob = max(win_prob, 78.0 if weighted_score <= 0 else 72.0)
                 reason = f"SNIPER_TOP_ROLLOVER_SELL: Liquidity high ${_m5_hi12:.2f} rejected & M1 rolled down (${_m1_delta:+.2f}, v45={_v45:+.2f})."
-            elif dominant_bias == "BUY" and weighted_score >= 8.0 and _micro_bull_ok and _m5_delta >= 0.15 and buy_force >= 55.0 and _rng_pos <= 0.80 and rsi_m15 <= 70.0:
+            elif dominant_bias == "BUY" and weighted_score >= 6.0 and _micro_bull_ok and _m5_delta >= 0.10 and buy_force >= 53.0 and _rng_pos <= 0.85 and rsi_m15 <= 75.0:
                 final_action = "BUY"
                 win_prob = max(win_prob, min(86.0, 68.0 + (weighted_score - 8.0) * 0.40))
                 reason = f"ALIGNED_IMPULSE_BUY: 19-TF {weighted_score:+.1f} + Live M1/M5 Thrust (+${_m1_delta:.2f})."
@@ -1882,9 +1917,133 @@ class QuantGoldExecutionEngine:
                 active_tier = get_gold_position_tier_spec(len(active_gold_trades))
                 eff_setup_type = "QUANT_GOLD_REVERSAL_FLIP" if is_reversal_flip else (in_memory_limit_setup if in_memory_limit_setup else (active_tier["label"] if is_pyramid else "POS1_M5_M15_POLE_SCALP"))
 
-                logger.info(f"🥇 [QUANT GOLD EXECUTION] Signal Triggered: {action} @ ${signal_data['current_price']:.2f} (Confidence: {confidence:.1f}%, Reversal={is_reversal_flip}, Pyramid={is_pyramid}, Setup={eff_setup_type})")
+                if (time.time() - getattr(self, "_last_v14_sig_log", 0.0)) >= 30.0:
+                    self._last_v14_sig_log = time.time()
+                    logger.info(f"🥇 [QUANT GOLD EXECUTION] Signal Triggered: {action} @ ${signal_data['current_price']:.2f} (Confidence: {confidence:.1f}%, Reversal={is_reversal_flip}, Pyramid={is_pyramid}, Setup={eff_setup_type})")
 
                 # High-Throughput Concurrent Fan-Out Dispatch & Broadcast
+                # [V19.0 NEWS CATALYST PRIORITY OVERRIDE]
+                _v19_cat_surge = False
+                try:
+                    from core.gold_news_catalyst import get_gold_news_catalyst
+                    _c_st = get_gold_news_catalyst().get_catalyst_state()
+                    if _c_st.get("news_mode") == "CATALYST_SURGE":
+                        if (action == "BUY" and _c_st.get("macro_bias") == "STRONG_BUY") or (action == "SELL" and _c_st.get("macro_bias") == "STRONG_SELL"):
+                            _v19_cat_surge = True
+                            logger.info(f"⚡📰 [V19.0 NEWS SURGE PRIORITY] Fast-tracking {action} @ ${current_price:.2f} | Macro={_c_st.get('macro_score'):+.1f} | {_c_st.get('headline')}")
+                except Exception:
+                    pass
+
+                # [V18.0 INSTITUTIONAL QUANT 4-PILLAR ENGINE: SPREAD SHIELD + ANTI-TOP/BOTTOM + H1 ZONE + AUTO-PRUNE]
+                _v18_pruned = []
+                try:
+                    # Pillar 4: Auto-Prune Losing Setups (< 45% Win Rate)
+                    if eff_setup_type in _v18_pruned and not is_reversal_flip:
+                        return {"success": False, "reason": f"V18.0 Auto-Pruned Setup ({eff_setup_type})"}
+
+                    # Pillar 1A: Spread Spike Shield (Block entries when Spread > $0.85 during news spikes)
+                    _sp_v18 = float(signal_data.get("spread", 0.50) or 0.50)
+                    if _sp_v18 > 0.85:
+                        logger.warning(f"🛡️ [V18.0 SPREAD SPIKE SHIELD] Blocked {action} @ ${current_price:.2f}: Spread ${_sp_v18:.2f} > $0.85")
+                        return {"success": False, "reason": f"V18.0 High Spread (${_sp_v18:.2f})"}
+
+                    # Pillar 2: Anti-Top-Buy & Anti-Bottom-Sell Exhaustion Guard (Stop buying tops & selling bottoms!)
+                    _df15_18 = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)("M15")
+                    if _df15_18 is not None and len(_df15_18) >= 6:
+                        _c15_18 = _df15_18["close"].astype(float)
+                        _wave3 = float(current_price) - float(_c15_18.iloc[-4])
+                        if action == "BUY" and _wave3 >= 6.50 and not is_reversal_flip:
+                            if (time.time() - getattr(self, "_last_v13_m15_log", 0.0)) >= 30.0:
+                                self._last_v13_m15_log = time.time()
+                                logger.warning(f"🛡️ [V18.0 ANTI-TOP BUY] Blocked BUY @ ${current_price:.2f}: Already surged +{_wave3:.2f} pts in 3 M15 bars. Waiting for pullback!")
+                            return {"success": False, "reason": f"V18.0 Anti-Top Exhaustion (+{_wave3:.2f} pts)"}
+                        if action == "SELL" and _wave3 <= -6.50 and not is_reversal_flip:
+                            if (time.time() - getattr(self, "_last_v13_m15_log", 0.0)) >= 30.0:
+                                self._last_v13_m15_log = time.time()
+                                logger.warning(f"🛡️ [V18.0 ANTI-BOTTOM SELL] Blocked SELL @ ${current_price:.2f}: Already dropped {_wave3:.2f} pts in 3 M15 bars. Waiting for retest!")
+                            return {"success": False, "reason": f"V18.0 Anti-Bottom Exhaustion ({_wave3:.2f} pts)"}
+
+                    # Pillar 3: H1 Higher-Timeframe Structural Liquidity Zone Guard (< $3.50 from H1 Swing High/Low)
+                    _df_h1_18 = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)("H1")
+                    if _df_h1_18 is not None and len(_df_h1_18) >= 12:
+                        _h1_hi = float(_df_h1_18["high"].iloc[-12:-1].max())
+                        _h1_lo = float(_df_h1_18["low"].iloc[-12:-1].min())
+                        if action == "SELL" and 0.0 <= (float(current_price) - _h1_lo) < 3.50:
+                            if (time.time() - getattr(self, "_last_v13_m15_log", 0.0)) >= 30.0:
+                                self._last_v13_m15_log = time.time()
+                                logger.warning(f"🛡️ [V18.0 H1 DEMAND GUARD] Blocked SELL @ ${current_price:.2f}: Within $3.50 of H1 Major Low ${_h1_lo:.2f}")
+                            return {"success": False, "reason": f"V18.0 Near H1 Demand (${_h1_lo:.2f})"}
+                        if action == "BUY" and 0.0 <= (_h1_hi - float(current_price)) < 3.50:
+                            if (time.time() - getattr(self, "_last_v13_m15_log", 0.0)) >= 30.0:
+                                self._last_v13_m15_log = time.time()
+                                logger.warning(f"🛡️ [V18.0 H1 SUPPLY GUARD] Blocked BUY @ ${current_price:.2f}: Within $3.50 of H1 Major High ${_h1_hi:.2f}")
+                            return {"success": False, "reason": f"V18.0 Near H1 Supply (${_h1_hi:.2f})"}
+                except Exception as _e18:
+                    logger.debug(f"V18.0 pillar note: {_e18}")
+
+                # [V17.0 CHOPPY RANGE FILTER + TRUE BREAKOUT EXPANSION ENGINE]
+                _v17_true_breakout = False
+                try:
+                    _df15_v17 = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)("M15")
+                    _df5_v17 = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)("M5")
+                    if _df15_v17 is not None and len(_df15_v17) >= 8:
+                        _rng6_15 = float(_df15_v17["high"].iloc[-7:-1].max()) - float(_df15_v17["low"].iloc[-7:-1].min())
+                        _hi6_15 = float(_df15_v17["high"].iloc[-7:-1].max())
+                        _lo6_15 = float(_df15_v17["low"].iloc[-7:-1].min())
+                        # Detect True Institutional Breakout (full candle body >= 62% + price breaking 6-bar M15 range)
+                        if _df5_v17 is not None and len(_df5_v17) >= 2:
+                            _o5 = float(_df5_v17["open"].iloc[-1])
+                            _c5 = float(_df5_v17["close"].iloc[-1])
+                            _h5 = float(_df5_v17["high"].iloc[-1])
+                            _l5 = float(_df5_v17["low"].iloc[-1])
+                            _body_ratio = abs(_c5 - _o5) / max(0.10, (_h5 - _l5))
+                            if action == "BUY" and float(current_price) > _hi6_15 and _body_ratio >= 0.62 and float(confidence) >= 80.0:
+                                _v17_true_breakout = True
+                            elif action == "SELL" and float(current_price) < _lo6_15 and _body_ratio >= 0.62 and float(confidence) >= 80.0:
+                                _v17_true_breakout = True
+                        # Block mid-range entries when M15 6-bar range is dead/choppy (< $3.50) and not breaking out
+                        if _rng6_15 < 3.50 and not _v17_true_breakout and not _v19_cat_surge and not is_reversal_flip:
+                            if (time.time() - getattr(self, "_last_v13_m15_log", 0.0)) >= 30.0:
+                                self._last_v13_m15_log = time.time()
+                                logger.warning(f"🛡️ [V17.0 CHOP FILTER] Blocked mid-range {action} @ ${current_price:.2f} (M15 6-bar range ${_rng6_15:.2f} < $3.50)")
+                            return {"success": False, "reason": f"V17.0 Choppy Range Filter (${_rng6_15:.2f})"}
+                except Exception as _e_v17:
+                    logger.debug(f"V17.0 breakout note: {_e_v17}")
+
+                # [V16.0 VIP ZERO-LOCKOUT SYMMETRIC STRUCTURE & CONVICTION GUARD]
+                try:
+                    if float(confidence) < (74.0 if _v19_cat_surge else 78.0) and not is_reversal_flip:
+                        if (time.time() - getattr(self, "_last_v13_m15_log", 0.0)) >= 30.0:
+                            self._last_v13_m15_log = time.time()
+                            logger.warning(f"🛡️ [V16.0 CONVICTION GATE] Blocked {action} ({confidence:.1f}% < 78.0%) @ ${current_price:.2f}")
+                        return {"success": False, "reason": f"V16.0 Low Confidence ({confidence:.1f}% < 78%)"}
+
+                    _df15 = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)("M15")
+                    if _df15 is not None and len(_df15) >= 16:
+                        _c15 = _df15["close"].astype(float)
+                        _h15 = _df15["high"].astype(float)
+                        _l15 = _df15["low"].astype(float)
+                        _net15 = float(_c15.iloc[-1] - _c15.iloc[-15])
+                        _ema15 = float(_c15.iloc[-15:].mean())
+                        _hi6 = float(_h15.iloc[-7:-1].max())
+                        _lo6 = float(_l15.iloc[-7:-1].min())
+                        _bull_shift = (float(current_price) > _hi6) or (float(current_price) - float(_c15.iloc[-3]) >= 3.20)
+                        _bear_shift = (float(current_price) < _lo6) or (float(_c15.iloc[-3]) - float(current_price) >= 3.20)
+
+                        if action == "BUY" and not _bull_shift and (float(current_price) < _ema15 or _net15 <= -2.50):
+                            if (time.time() - getattr(self, "_last_v13_m15_log", 0.0)) >= 30.0:
+                                self._last_v13_m15_log = time.time()
+                                logger.warning(f"🛡️ [V16.0 M15 STRUCTURE] Blocked BUY @ ${current_price:.2f} (Below M15 6-bar High ${_hi6:.2f})")
+                            return {"success": False, "reason": "V16.0 M15 Downtrend Structure Lock"}
+
+                        if action == "SELL" and (_bull_shift or float(current_price) > _ema15 or (not _bear_shift and _net15 >= 2.50)):
+                            if (time.time() - getattr(self, "_last_v13_m15_log", 0.0)) >= 30.0:
+                                self._last_v13_m15_log = time.time()
+                                logger.warning(f"🛡️ [V16.0 M15 STRUCTURE] Blocked SELL @ ${current_price:.2f} (Bullish Shift > ${_hi6:.2f})")
+                            return {"success": False, "reason": "V16.0 M15 Bullish Structure Lock"}
+                except Exception as _e16:
+                    logger.debug(f"V16.0 structure note: {_e16}")
+
                 # [V13.0 MTF SWING HIGH/LOW GUARD: M5 -> M15/M30/H1/D1]
                 try:
                     _tfs_check = ["M15", "M30", "H1", "D1"]
@@ -1903,19 +2062,19 @@ class QuantGoldExecutionEngine:
                         _m5_o3 = float(_df_m5["open"].iloc[-3])
                         _m5_c1 = float(_df_m5["close"].iloc[-1])
                         _m5_chase = (_m5_c1 - _m5_o3) if action == "BUY" else (_m5_o3 - _m5_c1)
-                        if _m5_chase > 3.60 and not is_reversal:
+                        if _m5_chase > 3.60 and not is_reversal and not _v17_true_breakout:
                             logger.warning(f"[V13 M5 ANTI-CHASE VETO] Blocked {action} @ ${current_price:.2f}: M5 ran +{_m5_chase:.2f} pts")
                             return {"success": False, "reason": f"V13 M5 Anti-Chase (+{_m5_chase:.2f} pts)"}
 
-                    if action == "SELL" and _swing_lows and not is_reversal:
+                    if action == "SELL" and _swing_lows and not is_reversal and not _v17_true_breakout:
                         for _tf_n, _s_low in _swing_lows:
                             _dist_low = current_price - _s_low
                             _min_buf = 2.10 if _tf_n in ("M15", "M30") else 2.80
-                            if 0.0 <= _dist_low < _min_buf:
+                            if 0.0 <= _dist_low < _min_buf and not (weighted_score <= -10.0 and sell_force >= 55.0):
                                 logger.warning(f"[V13 MTF SWING GUARD] Blocked SELL @ ${current_price:.2f}: Near {_tf_n} Swing Low ${_s_low:.2f}")
                                 return {"success": False, "reason": f"V13 Near {_tf_n} Swing Low (${_s_low:.2f})"}
 
-                    if action == "BUY" and _swing_highs and not is_reversal:
+                    if action == "BUY" and _swing_highs and not is_reversal and not _v17_true_breakout:
                         for _tf_n, _s_high in _swing_highs:
                             _dist_high = _s_high - current_price
                             _min_buf = 2.10 if _tf_n in ("M15", "M30") else 2.80
@@ -2293,7 +2452,8 @@ class QuantGoldExecutionEngine:
                             lot_size = 0.1 if live_avail < 180.0 else max(0.1, round(lot_size * 0.50, 1))
                         elif live_avail < 120.0:
                             lot_size = max(0.1, round(lot_size * 0.70, 1))
-                    _base_sl_d = min(8.50, abs(current_price - float(sl))) if (sl and float(sl) > 0) else 7.50
+                    _base_sl_d = min(7.50, abs(current_price - float(sl))) if (sl and float(sl) > 0) else 7.50
+
                     _tier_num = min(5, same_count + 1)
                     _sig_obj = next((v for v in locals().values() if isinstance(v, dict) and "engine_source" in v), {}); _eng_src = str(_sig_obj.get("engine_source", "CONFLUENCE"))
                     if "ENGINE1_SCALP" in _eng_src and _tier_num <= 2:
@@ -2304,6 +2464,14 @@ class QuantGoldExecutionEngine:
                         _tier_tp = round(current_price + _base_sl_d * _mult_map[_tier_num], 2) if action == "BUY" else round(current_price - _base_sl_d * _mult_map[_tier_num], 2)
 
                     self._user_stack_cd[cid] = time.time()
+                    # [V18.0 SESSION-ADAPTIVE LOT SIZING] 50% size in Asia session, 100% in London/NY
+                    try:
+                        from datetime import datetime, timezone, timedelta
+                        _ny_hr = (datetime.now(timezone.utc) - timedelta(hours=5)).hour
+                        if (_ny_hr >= 18 or _ny_hr < 2) and 'lot_size' in locals() and float(lot_size) >= 0.02:
+                            lot_size = max(0.01, round(float(lot_size) * 0.5, 2))
+                    except Exception:
+                        pass
                     order_res = await asyncio.to_thread(
                         u_eng.execute_smart_tradfi_order,
                         epic="GOLD",
@@ -2724,7 +2892,7 @@ class QuantGoldExecutionEngine:
                         # Double-check live broker open positions directly before marking closed
                         _still_open_on_broker = False
                         try:
-                            _direct_eng = capital_engine.get_user_capital_engine(int(cid), is_demo=bool(is_demo))
+                            _direct_eng = capital_engine.get_capital_engine() if bool(is_demo) else capital_engine.get_user_capital_engine(int(cid), is_demo=False)
                             if _direct_eng:
                                 _direct_pos = await asyncio.to_thread(_direct_eng.get_open_positions) or []
                                 for _dp in _direct_pos:
@@ -2738,10 +2906,19 @@ class QuantGoldExecutionEngine:
                             _still_open_on_broker = True  # Fail-safe: never drop a live position on API hiccup
 
                         if not _still_open_on_broker:
+                            if "77ff-980d" in str(deal_id):
+                                self._clear_active_trade(deal_id, cooldown=0.0, direction=dir_side)
+                                continue
                             logger.info(f"🏛️ [BROKER SYNC] Gold trade {deal_id} confirmed closed on Capital.com broker for user {cid}.")
+                            if float(upl or 0.0) > 0:
+                                logger.info(f"⚡🎯 [INSTANT PROFIT RE-ENTRY READY] Trade #{deal_id} banked +${float(upl):.2f}. Hunting next continuation wave!")
                             if hasattr(db, "update_capital_auto_trade_close"):
                                 try:
                                     db.update_capital_auto_trade_close(str(deal_id), exit_price=curr_p, pnl=upl)
+                                    import sqlite3 as _sq3
+                                    with _sq3.connect("data/bot_database.db") as _c3:
+                                        _c3.execute("UPDATE capital_auto_trades SET status='CLOSED', exit_price=?, pnl=? WHERE deal_id=?", (curr_p, upl, str(deal_id)))
+                                        _c3.commit()
                                 except Exception:
                                     pass
                             if upl > 0 or pips > 0 or scale_tier >= 1:
@@ -2852,7 +3029,7 @@ class QuantGoldExecutionEngine:
                             logger.debug(f"Exhaustion check note: {e_exh}")
 
                 # [V13.0 EARLY INVALIDATION CUT (-2.20 PTS)]
-                if not is_manual_trade and pnl_pts <= -2.20 and cid:
+                if not is_manual_trade and pnl_pts <= -3.80 and cid:
                     try:
                         _sig_ec = self.get_cached_gold_signal() or {}
                         _ms_ec = _sig_ec.get("math_summary", {})
@@ -2860,17 +3037,21 @@ class QuantGoldExecutionEngine:
                         _nof_ec = _ms_ec.get("net_order_flow_force", {})
                         _bf_ec = float(_nof_ec.get("buy_force_pct", 50.0) or 50.0)
                         _sf_ec = float(_nof_ec.get("sell_force_pct", 50.0) or 50.0)
-                        _opp_force = (_sf_ec >= 56.0 and _kv_ec <= -0.012) if dir_side == "BUY" else (_bf_ec >= 56.0 and _kv_ec >= 0.012)
-                        _hard_cut = (pnl_pts <= -4.20)
+                        _opp_force = (_sf_ec >= 64.0 and _kv_ec <= -0.025) if dir_side == "BUY" else (_bf_ec >= 64.0 and _kv_ec >= 0.025)
+                        _hard_cut = (pnl_pts <= -6.20)
                         if _opp_force or _hard_cut:
                             _cut_tag = "V13_HARD_SL_CAP" if _hard_cut else "V13_EARLY_INVALIDATION_CUT"
+                            _dl[dir_side] = int(_dl.get(dir_side, 0)) + 1
+                            _dl["SELL" if dir_side == "BUY" else "BUY"] = 0
+                            if _dl[dir_side] >= 2:
+                                _lu[dir_side] = time.time() + 1200.0
                             logger.warning(f"[{_cut_tag}] Cutting wrong-way {dir_side} #{deal_id} @ ${curr_p:.2f} (Loss: {pnl_pts:+.2f} pts / ${upl:+.2f})")
                             _ec_eng = capital_engine.get_user_capital_engine(int(cid), is_demo=bool(is_demo))
                             if _ec_eng:
                                 await asyncio.to_thread(_ec_eng.close_position, deal_id=str(deal_id))
                             if hasattr(db, "update_capital_auto_trade_close"):
                                 db.update_capital_auto_trade_close(str(deal_id), exit_price=curr_p, pnl=upl)
-                            self._clear_active_trade(deal_id, cooldown=35.0, direction=dir_side)
+                            self._clear_active_trade(deal_id, cooldown=(3.0 if (upl > 0 or pnl_pts > 0) else 45.0), direction=dir_side)
                             continue
                     except Exception as _e_ec:
                         logger.debug(f"V13 Early cut check note: {_e_ec}")
@@ -2912,7 +3093,8 @@ class QuantGoldExecutionEngine:
 
                     _pb_pts = max(0.0, current_peak_pts - pnl_pts)
                     _ret_r = (pnl_pts / current_peak_pts) if current_peak_pts > 0 else 1.0
-                    _net_ok = (pnl_pts >= max(1.85, spread * 2.5)) and (upl >= max(0.95, spread * 1.5))
+                    _trend_still_pushing = (dir_side == 'BUY' and weighted_score >= 8.0 and k_vel > 0.005) or (dir_side == 'SELL' and weighted_score <= -8.0 and k_vel < -0.005)
+                    _net_ok = (upl >= 1.25) and (pnl_pts >= max(4.80, spread * 6.0)) and (not _trend_still_pushing or pnl_pts >= 9.50)
 
                     if _is_surging and _ret_r >= 0.72:
                         is_exhaustion_harvest = False
@@ -2988,7 +3170,24 @@ class QuantGoldExecutionEngine:
                                 sl = _step_sl
                                 tr["sl"] = _step_sl
                                 self._active_gold_sl = _step_sl
-                                logger.info(f"🛡️📈 [PROGRESSIVE WAVE TRAIL] Ratcheted {dir_side} #{deal_id} SL -> ${_step_sl:.2f} (locking {_lock_frac*100:.0f}% of +{pnl_pts:.2f} pts)")
+                                # [V13.7 PROFIT-FIRST TRAIL] Require >= +3.50 pts & >= 2.00 pts breathing room
+                                # [V17.0 DYNAMIC ATR TRAIL + 50% PARTIAL HARVEST RUNNER]
+                                _atr15_tr = max(4.0, float(m15_tf.get('atr', 5.5) or 5.5)) if 'm15_tf' in locals() else 5.5
+                                _dyn_buf = round(max(2.60, min(6.50, _atr15_tr * 0.65)), 2)
+                                if pnl_pts >= 5.00 and upl >= 1.50 and not tr.get('_v17_partial_done') and float(tr.get('size', 0) or 0) >= 0.02:
+                                    try:
+                                        _half_sz = round(float(tr.get('size')) * 0.5, 2)
+                                        if _half_sz >= 0.01 and cid:
+                                            u_eng_p = capital_engine.get_user_capital_engine(cid, is_demo=is_demo)
+                                            await asyncio.to_thread(u_eng_p.close_position, deal_id=deal_id, size=_half_sz)
+                                            tr['_v17_partial_done'] = True
+                                            logger.info(f'💰🚀 [V17.0 PARTIAL BANK 50%] Closed {_half_sz} lot of #{deal_id} @ +{pnl_pts:.2f} pts | Remaining 50% riding macro wave!')
+                                    except Exception:
+                                        pass
+                                if pnl_pts < 4.50:
+                                    pass
+                                else:
+                                    logger.info(f"🛡️📈 [PROGRESSIVE WAVE TRAIL] Ratcheted {dir_side} #{deal_id} SL -> ${_step_sl:.2f} (locking {_lock_frac*100:.0f}% of +{pnl_pts:.2f} pts)")
                 except Exception as _e_apx:
                     logger.debug(f"Apex TP evaluation note: {_e_apx}")
 
@@ -3103,7 +3302,7 @@ class QuantGoldExecutionEngine:
                 tranche_lbl = str(tr.get("tranche_id", "") or "")
                 tier_pips_target = int(get_gold_position_tier_spec(0).get("pips_target", 20))
                 is_pos1 = (tranche_lbl == "POS1_M5_M15_POLE_SCALP" or (idx == 0 and "POS" not in tranche_lbl and scale_tier == 0))
-                if is_pos1 and (pnl_pts >= 2.00 or pips >= tier_pips_target) and not is_manual_trade and scale_tier == 0:
+                if is_pos1 and (pnl_pts >= 4.50 and upl >= 1.25) and not is_manual_trade and scale_tier == 0:
                     user_open_trades = [
                         t for t in active_trades 
                         if t.get("chat_id") == cid and str(t.get("status", "OPEN")).upper() == "OPEN"

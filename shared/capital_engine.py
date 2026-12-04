@@ -1812,6 +1812,9 @@ class CapitalComEngine:
                         is_sa_caller = (getattr(self, "custom_chat_id", None) == SUPER_ADMIN_ID or 
                                         str(getattr(self, "account_id", "")) in ["216890638652757188", "329832717876539678", "1612591526"])
                         if is_sa_caller:
+                            if float(avail_bal or 0.0) < 50.0 and float(size) > 0.10:
+                                logger.info(f"🛡️ [V13.2 LOT CLAMP] Clamping Super Admin size {size} -> 0.10 lot (Avail ${float(avail_bal or 0.0):.2f} < $50)")
+                                size = 0.10
                             logger.info(f"👑 [SUPER ADMIN MARGIN BYPASS] Required margin ${req_margin:,.2f} > Avail ${avail_cash:,.2f}. Proceeding without local pre-flight margin block for Super Admin!")
                         else:
                             logger.warning(f"🛡️ [MARGIN PRE-FLIGHT] Order blocked for {resolved_epic}: Required margin ${req_margin:,.2f} exceeds available cash ${avail_cash:,.2f}.")
