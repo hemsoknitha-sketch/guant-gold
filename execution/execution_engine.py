@@ -123,6 +123,62 @@ V16_WHIPSAW_MAX_FRAC = 0.50       # opposite wick > 50% of the M5 bar = whipsaw,
 V16_NEWS_ARM_MINUTES = 30.0      # pre-news window in which signals ARM pendings
 V16_PENDING_MAX = 2               # at most one pending per direction in RAM
 
+# ===== V17 (2026-12-04): Confluence Cluster Pendings (TV Matrix, cleaned) =====
+# The user's TradingView 10-Group Confluence Matrix (AQ119) is integrated
+# as core/tv_confluence_matrix.py - AUDITED, not blindly copied. Gaps fixed
+# there: direction-aware Golden Pocket, real swing-pivot pitchfork,
+# bearish harmonic branch that could never fire, fabricated 94.5% win
+# rate removed (None until 20+ DEMO trades), ATR-scaled thresholds,
+# Gann scale from ATR (level only), Fourier weak +/-5, circles/spiral/
+# arcs zero score weight, tick-volume proxies labelled, H1 wired in,
+# magnet snap actually used, OLS R^2 < 0.30 gate, no fake fallback
+# levels, Kelly sizing implemented, Elliott NOT claimed (not implemented).
+# V17 rule: a pending level is valid ONLY where >=3 INDEPENDENT tools
+# agree within the cluster tolerance (single-tool levels never arm).
+# Release needs V16 conditions + confluence score >= 35 in direction
+# + H1 agrees + RRR >= 2.0 + spread <= $1.80 on the news path.
+# V17_ENABLED = False restores exact V16 behaviour; all V15 + V16
+# protections are unchanged.
+V17_ENABLED = True
+V17_CONF_MIN = 75.0          # same live confidence threshold as V16
+V17_SCORE_MIN = 35.0         # confluence score needed to arm AND release
+V17_CLUSTER_MIN_TOOLS = 3    # >=3 independent tools must agree on a level
+V17_PENDING_TTL_SECONDS = 900.0   # pending dies after 15 min unreleased
+V17_PENDING_MAX = 2               # at most one pending per direction in RAM
+V17_NEWS_SPREAD_MAX = 1.80  # news-path releases need spread <= $1.80
+V17_TP_MIN_R = 2.00          # no TP level giving >= 2.0R -> NO arm
+V17_KELLY_MIN_TRADES = 20    # DEMO trades needed before Kelly sizing
+V17_LOT_FIXED = 0.01         # fixed lot until Kelly data exists
+V17_LOT_MAX = 0.10           # lot cap for equity < $50
+
+
+def _v17_matrix_module():
+    """Lazy import of the cleaned TV matrix (None when unavailable -
+    V17 then falls back to exact V16 behaviour, never crashes)."""
+    try:
+        from core.tv_confluence_matrix import (
+            get_tradingview_confluence_matrix, build_candidate_levels,
+            find_confluence_clusters, snap_to_market_grid,
+            ohlc_candidates_from_df, kelly_lot, compute_rrr)
+        return {"matrix": get_tradingview_confluence_matrix(),
+                "build_candidate_levels": build_candidate_levels,
+                "find_confluence_clusters": find_confluence_clusters,
+                "snap_to_market_grid": snap_to_market_grid,
+                "ohlc_candidates_from_df": ohlc_candidates_from_df,
+                "kelly_lot": kelly_lot, "compute_rrr": compute_rrr}
+    except Exception:
+        pass
+    try:
+        import tv_confluence_matrix as _m
+        return {"matrix": _m.get_tradingview_confluence_matrix(),
+                "build_candidate_levels": _m.build_candidate_levels,
+                "find_confluence_clusters": _m.find_confluence_clusters,
+                "snap_to_market_grid": _m.snap_to_market_grid,
+                "ohlc_candidates_from_df": _m.ohlc_candidates_from_df,
+                "kelly_lot": _m.kelly_lot, "compute_rrr": _m.compute_rrr}
+    except Exception:
+        return None
+
 
 def _v16_sl_distance(atr_m15, atr_h1):
     """Structural SL distance: max(1.0x ATR_M15, 0.6x ATR_H1), clamped $4-9."""
@@ -1283,6 +1339,475 @@ class QuantGoldExecutionEngine:
         except Exception:
             return (False, "NORMAL", "")
 
+    # ===== V17: Confluence Cluster Pendings (TV Matrix, cleaned) =====
+    def _v17_confluence(self, signal_data):
+        """Live M15/H1 candles -> cleaned TV matrix result + clusters
+        rebuilt WITH session poles as extra candidate levels.
+        Returns (conf_dict, clusters) or (None, []) when the matrix is
+        unavailable or the data is invalid - V17 then does nothing and
+        V16 behaviour continues (never a fake level, never a crash)."""
+        mod = _v17_matrix_module()
+        if not mod:
+            return (None, [])
+        try:
+            _df15 = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)("M15")
+            _dfh = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)("H1")
+        except Exception:
+            return (None, [])
+        try:
+            _price = float((signal_data or {}).get("current_price", 0.0) or 0.0)
+        except Exception:
+            _price = 0.0
+        if _df15 is None or len(_df15) < 15 or _price <= 0:
+            return (None, [])
+        try:
+            conf = mod["matrix"].compute_confluence(_df15, _price, _dfh)
+        except Exception as _e:
+            logger.debug(f"V17 confluence note: {_e}")
+            return (None, [])
+        if not isinstance(conf, dict) or not conf.get("valid"):
+            return (None, [])
+        # Rebuild clusters WITH poles: session poles + M15 extremes are
+        # extra candidate levels (they were not inside the matrix).
+        try:
+            lv = self._v16_structural_levels(signal_data)
+            extra = [
+                {"price": lv["pole_hi"], "tool": "POLE_HI", "direction": "SELL"},
+                {"price": lv["pole_lo"], "tool": "POLE_LO", "direction": "BUY"},
+                {"price": lv["m15_hi6"], "tool": "M15_HI6", "direction": "SELL"},
+                {"price": lv["m15_lo6"], "tool": "M15_LO6", "direction": "BUY"},
+            ]
+            cand = mod["build_candidate_levels"](conf, extra_levels=extra)
+            clusters = mod["find_confluence_clusters"](
+                cand, tol=float(conf.get("cluster_tol", 1.50) or 1.50))
+            _grid = mod["ohlc_candidates_from_df"](_df15, max_bars=40)
+            for _cl in clusters:
+                _cl["price_raw"] = _cl["price"]
+                _cl["price"] = mod["snap_to_market_grid"](_cl["price"], _grid)
+        except Exception as _e:
+            logger.debug(f"V17 cluster rebuild note: {_e}")
+            clusters = conf.get("clusters", []) or []
+        return (conf, clusters)
+
+    def _v17_kelly_lot(self, signal_data, sl_dist):
+        """Kelly sizing (fix #1): fixed 0.01 lot until 20+ DEMO trades
+        exist in self._v17_demo_stats; after that quarter-Kelly,
+        capped 0.10. Never raises."""
+        stats = getattr(self, "_v17_demo_stats", None)
+        if not isinstance(stats, dict):
+            stats = {}
+        try:
+            equity = float((signal_data or {}).get("equity", 0.0) or 0.0)
+        except Exception:
+            equity = 0.0
+        mod = _v17_matrix_module()
+        if not mod:
+            return V17_LOT_FIXED
+        try:
+            return float(mod["kelly_lot"](
+                equity, stats.get("win_rate"), stats.get("avg_win"),
+                stats.get("avg_loss"), int(stats.get("trades", 0) or 0),
+                float(sl_dist or 0.0)))
+        except Exception:
+            return V17_LOT_FIXED
+
+    def _v17_compute_pending(self, direction, cluster, current_price,
+                             signal_data, conf):
+        """Cluster -> pending dict, or None (no arm).
+        kind: STOP (breakout cluster beyond price) or LIMIT (retracement
+        cluster on the near side). SL = nearest invalidation level
+        beyond the cluster +/- 0.3 ATR, clamped $4-9. TP1 = next
+        confluence cluster in direction, TP2 = Fib ext 1.618, minimum
+        2.0R. If NO TP level gives >= 2.0R the pending is NOT armed."""
+        direction = str(direction or "").upper()
+        if direction not in ("BUY", "SELL") or not isinstance(cluster, dict):
+            return None
+        try:
+            price = float(current_price or 0.0)
+            cprice = float(cluster.get("price", 0.0) or 0.0)
+        except Exception:
+            return None
+        if price <= 0 or cprice <= 0:
+            return None
+        lv = self._v16_structural_levels(signal_data)
+        atr_m15 = float(lv.get("atr_m15", 6.50) or 6.50)
+        atr_h1 = float(lv.get("atr_h1", 14.00) or 14.00)
+        sl_dist0 = _v16_sl_distance(atr_m15, atr_h1)
+        buf = V16_PENDING_BUFFER_PTS
+        if direction == "BUY":
+            kind = "STOP" if cprice > price else "LIMIT"
+            trigger = (cprice + buf) if kind == "STOP" else cprice
+            below = [v for v in (lv["pole_lo"], lv["m15_lo6"], lv["fib_sup"],
+                                 lv["ols_lower"], cprice - sl_dist0)
+                     if v and v < trigger]
+            if below:
+                anchor = max(below)
+                sl = anchor - V16_SL_BUFFER_ATR * atr_m15
+                sl = max(trigger - V16_SL_MAX, min(trigger - V16_SL_MIN, sl))
+            else:
+                sl = trigger - sl_dist0
+            sl_dist = round(trigger - sl, 2)
+            invalidation = round(sl, 2)
+        else:
+            kind = "STOP" if cprice < price else "LIMIT"
+            trigger = (cprice - buf) if kind == "STOP" else cprice
+            above = [v for v in (lv["pole_hi"], lv["m15_hi6"], lv["fib_res"],
+                                 lv["ols_upper"], cprice + sl_dist0)
+                     if v and v > trigger]
+            if above:
+                anchor = min(above)
+                sl = anchor + V16_SL_BUFFER_ATR * atr_m15
+                sl = min(trigger + V16_SL_MAX, max(trigger + V16_SL_MIN, sl))
+            else:
+                sl = trigger + sl_dist0
+            sl_dist = round(sl - trigger, 2)
+            invalidation = round(sl, 2)
+        if sl_dist < V16_SL_MIN or sl_dist > V16_SL_MAX:
+            sl_dist = round(max(V16_SL_MIN, min(V16_SL_MAX, sl_dist)), 2)
+            sl = round(trigger - sl_dist, 2) if direction == "BUY" else round(trigger + sl_dist, 2)
+            invalidation = round(sl, 2)
+        # TP1 = next cluster in direction; TP2 = Fib ext 1.618.
+        fib = (conf or {}).get("fibonacci", {}) or {}
+        try:
+            ext1618 = float(fib.get("ext_1618", 0.0) or 0.0)
+        except Exception:
+            ext1618 = 0.0
+        clusters = []
+        try:
+            _c, clusters = self._v17_confluence(signal_data)
+            _c = _c  # conf already computed by caller; clusters reused
+        except Exception:
+            clusters = []
+        tp1 = 0.0
+        if direction == "BUY":
+            ahead = sorted([float(c.get("price", 0.0) or 0.0)
+                            for c in (clusters or [])
+                            if float(c.get("price", 0.0) or 0.0) > trigger])
+            tp1 = ahead[0] if ahead else 0.0
+            tp2 = ext1618 if ext1618 > trigger else 0.0
+        else:
+            ahead = sorted([float(c.get("price", 0.0) or 0.0)
+                            for c in (clusters or [])
+                            if float(c.get("price", 0.0) or 0.0) < trigger],
+                           reverse=True)
+            tp1 = ahead[0] if ahead else 0.0
+            tp2 = ext1618 if 0.0 < ext1618 < trigger else 0.0
+        mod = _v17_matrix_module()
+        rr_fn = mod["compute_rrr"] if mod else None
+        tp = 0.0
+        for _cand_tp in (tp1, tp2):
+            if not _cand_tp:
+                continue
+            _rr = rr_fn(trigger, sl, _cand_tp) if rr_fn else abs(_cand_tp - trigger) / max(sl_dist, 0.01)
+            if _rr >= V17_TP_MIN_R:
+                tp = round(float(_cand_tp), 2)
+                break
+        if not tp:
+            logger.info("🚫 [V17 CLUSTER] %s cluster $%.2f NOT armed: no TP level gives >= %.1fR (TP1 $%.2f TP2 $%.2f SL dist $%.2f)." % (
+                direction, cprice, V17_TP_MIN_R, tp1, tp2, sl_dist))
+            return None
+        tp_dist = round(abs(tp - trigger), 2)
+        rr = round(tp_dist / sl_dist, 2) if sl_dist > 0 else 0.0
+        lot = self._v17_kelly_lot(signal_data, sl_dist)
+        return {
+            "direction": direction, "kind": kind, "trigger": round(trigger, 2),
+            "cluster_price": round(cprice, 2),
+            "cluster_tools": list(cluster.get("tools", []) or []),
+            "cluster_tool_count": int(cluster.get("tool_count", 0) or 0),
+            "sl": round(sl, 2), "tp": tp,
+            "tp2": round(tp2, 2) if tp2 else tp,
+            "invalidation": invalidation,
+            "sl_dist": sl_dist, "tp_dist": tp_dist, "rr": rr, "lot": lot,
+            "score": float((conf or {}).get("score", 0.0) or 0.0),
+        }
+
+    def _v17_arm_pending(self, direction, cluster, current_price,
+                         signal_data, conf, source):
+        """Arm a V17 cluster pending in RAM. Returns the pending dict or
+        None. At most one pending per direction is held."""
+        if not V17_ENABLED:
+            return None
+        try:
+            pending = self._v17_compute_pending(
+                direction, cluster, current_price, signal_data, conf)
+        except Exception as _e:
+            logger.debug(f"V17 pending compute note: {_e}")
+            return None
+        if not pending:
+            return None
+        pending.update({"source": str(source or "cluster"), "ts": time.time()})
+        store = getattr(self, "_v17_pending", None)
+        if not isinstance(store, dict):
+            store = {}
+            self._v17_pending = store
+        for _p in list(store.values()):
+            if isinstance(_p, dict) and str(_p.get("direction")) == pending["direction"] \
+                    and abs(float(_p.get("trigger", 0.0) or 0.0) - pending["trigger"]) <= 0.50:
+                return _p
+        store[pending["direction"]] = pending
+        logger.info("📋 [V17 PENDING ARMED] %s %s trigger $%.2f (cluster $%.2f, %d tools: %s) SL $%.2f TP $%.2f (%.1fR) lot %.2f src=%s" % (
+            pending["direction"], pending["kind"], pending["trigger"],
+            pending["cluster_price"], pending["cluster_tool_count"],
+            ",".join(pending["cluster_tools"]), pending["sl"], pending["tp"],
+            pending["rr"], pending["lot"], str(source or "cluster")))
+        logger.info("🎯 [V17 CLUSTER] %s SL $%.2f (dist $%.2f, invalidation $%.2f) TP1 $%.2f TP2 $%.2f score %+.1f" % (
+            pending["direction"], pending["sl"], pending["sl_dist"],
+            pending["invalidation"], pending["tp"], pending["tp2"], pending["score"]))
+        return pending
+
+    def _v17_confirm_release(self, pending, current_price, spread,
+                             m5_candle, kalman_vel, conf, is_news):
+        """Release gating, verified at RELEASE time. ALL must hold:
+        V16 base (spread hard cap, touch, M5 close in-direction, no
+        whipsaw, Kalman aligned) AND confluence score >= 35 in the
+        pending direction AND H1 agrees AND RRR >= 2.0 AND spread
+        <= $1.80 on the news path. Returns (ok, reason)."""
+        if not isinstance(pending, dict):
+            return (False, "no pending")
+        direction = str(pending.get("direction", "")).upper()
+        kind = str(pending.get("kind", "STOP")).upper()
+        try:
+            trigger = float(pending.get("trigger", 0.0) or 0.0)
+            price = float(current_price or 0.0)
+            sp = float(spread or 0.0)
+        except Exception:
+            return (False, "bad pending/price/spread")
+        if sp > V15_SPREAD_MAX:
+            return (False, "spread $%.2f > $%.2f hard cap" % (sp, V15_SPREAD_MAX))
+        if is_news and sp > V17_NEWS_SPREAD_MAX:
+            return (False, "news-path spread $%.2f > $%.2f" % (sp, V17_NEWS_SPREAD_MAX))
+        # Touch is kind-aware: STOP needs price beyond the trigger,
+        # LIMIT needs price to come back TO the cluster level.
+        if direction == "BUY" and kind == "STOP" and price < trigger:
+            return (False, "price $%.2f has not touched BUY STOP $%.2f" % (price, trigger))
+        if direction == "SELL" and kind == "STOP" and price > trigger:
+            return (False, "price $%.2f has not touched SELL STOP $%.2f" % (price, trigger))
+        if direction == "BUY" and kind == "LIMIT" and price > trigger:
+            return (False, "price $%.2f has not pulled back to BUY LIMIT $%.2f" % (price, trigger))
+        if direction == "SELL" and kind == "LIMIT" and price < trigger:
+            return (False, "price $%.2f has not pulled back to SELL LIMIT $%.2f" % (price, trigger))
+        if direction not in ("BUY", "SELL"):
+            return (False, "bad pending direction")
+        if isinstance(m5_candle, dict):
+            try:
+                _o = float(m5_candle.get("open", 0.0) or 0.0)
+                _c = float(m5_candle.get("close", 0.0) or 0.0)
+                _h = float(m5_candle.get("high", 0.0) or 0.0)
+                _l = float(m5_candle.get("low", 0.0) or 0.0)
+            except Exception:
+                return (False, "bad M5 candle")
+            _rng = max(0.10, _h - _l)
+            if direction == "BUY" and _c <= _o:
+                return (False, "M5 candle did not close up (no confirmation)")
+            if direction == "SELL" and _c >= _o:
+                return (False, "M5 candle did not close down (no confirmation)")
+            _opp = (_h - _c) if direction == "BUY" else (_c - _l)
+            if _opp / _rng > V16_WHIPSAW_MAX_FRAC:
+                return (False, "whipsaw: opposite wick %.0f%% of M5 bar > 50%%" % (_opp / _rng * 100.0))
+        if kalman_vel is not None:
+            try:
+                _kv = float(kalman_vel)
+            except Exception:
+                _kv = 0.0
+            if direction == "BUY" and _kv < 0:
+                return (False, "Kalman velocity %+.4f not aligned with BUY" % _kv)
+            if direction == "SELL" and _kv > 0:
+                return (False, "Kalman velocity %+.4f not aligned with SELL" % _kv)
+        # Confluence score in the pending direction (live score when
+        # available, else the arm-time score stored on the pending).
+        _score = None
+        if isinstance(conf, dict) and conf.get("valid"):
+            try:
+                _score = float(conf.get("score", 0.0) or 0.0)
+            except Exception:
+                _score = None
+        if _score is None:
+            _score = float(pending.get("score", 0.0) or 0.0)
+        if direction == "BUY" and _score < V17_SCORE_MIN:
+            return (False, "confluence score %+.1f < +%.0f for BUY" % (_score, V17_SCORE_MIN))
+        if direction == "SELL" and _score > -V17_SCORE_MIN:
+            return (False, "confluence score %+.1f > -%.0f for SELL" % (_score, V17_SCORE_MIN))
+        # H1 must agree (fix #10); a valid H1 in the opposite direction blocks.
+        mod = _v17_matrix_module()
+        if mod and isinstance(conf, dict) and conf.get("valid"):
+            try:
+                if not mod["matrix"].h1_agrees(conf, direction):
+                    return (False, "H1 %s disagrees with %s" % (
+                        conf.get("h1_direction"), direction))
+            except Exception:
+                pass
+        # RRR >= 2.0 from the actual SL/TP.
+        try:
+            _rr = float(pending.get("rr", 0.0) or 0.0)
+        except Exception:
+            _rr = 0.0
+        if _rr < V17_TP_MIN_R:
+            return (False, "RRR %.2f < %.1f" % (_rr, V17_TP_MIN_R))
+        return (True, "cluster + score %+.1f + H1 agrees + RRR %.2f" % (_score, _rr))
+
+    def _v17_try_release_pending(self, signal_data, current_price, spread,
+                                 confidence, conf):
+        """Try to release an armed V17 pending. Invalidation cancels
+        FIRST: TTL expired, price closed beyond the invalidation level,
+        or the confluence score flipped sign. Returns (pending, reason)."""
+        store = getattr(self, "_v17_pending", None)
+        if not V17_ENABLED or not isinstance(store, dict) or not store:
+            return (None, "no V17 pending armed")
+        m5_candle = None
+        try:
+            _df5 = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)("M5")
+            if _df5 is not None and len(_df5) >= 1:
+                _r = _df5.iloc[-1]
+                m5_candle = {"open": float(_r["open"]), "close": float(_r["close"]),
+                             "high": float(_r["high"]), "low": float(_r["low"])}
+        except Exception:
+            m5_candle = None
+        kalman_vel = self._v16_kalman_velocity(signal_data)
+        try:
+            _is_news, _phase, _ev = self._v16_news_arm_window()
+        except Exception:
+            _is_news = False
+        now = time.time()
+        live_score = None
+        if isinstance(conf, dict) and conf.get("valid"):
+            try:
+                live_score = float(conf.get("score", 0.0) or 0.0)
+            except Exception:
+                live_score = None
+        for direction in list(store.keys()):
+            pending = store.get(direction)
+            try:
+                _tg = float(pending.get("trigger", 0.0) or 0.0)
+                _inv = float(pending.get("invalidation", 0.0) or 0.0)
+            except Exception:
+                _tg, _inv = 0.0, 0.0
+            if _v16_pending_expired(pending, now):
+                logger.info("🗑️ [V17 PENDING CANCELLED] %s trigger $%.2f expired after %.0fs unreleased." % (
+                    direction, _tg, V17_PENDING_TTL_SECONDS))
+                del store[direction]
+                continue
+            # Invalidation: price closed beyond the invalidation level.
+            try:
+                _px = float(current_price or 0.0)
+            except Exception:
+                _px = 0.0
+            if direction == "BUY" and _inv and _px < _inv:
+                logger.info("🗑️ [V17 PENDING CANCELLED] %s trigger $%.2f invalidated: price $%.2f closed below invalidation $%.2f." % (
+                    direction, _tg, _px, _inv))
+                del store[direction]
+                continue
+            if direction == "SELL" and _inv and _px > _inv:
+                logger.info("🗑️ [V17 PENDING CANCELLED] %s trigger $%.2f invalidated: price $%.2f closed above invalidation $%.2f." % (
+                    direction, _tg, _px, _inv))
+                del store[direction]
+                continue
+            # Invalidation: confluence score flipped sign.
+            if live_score is not None:
+                if direction == "BUY" and live_score < -V17_SCORE_MIN:
+                    logger.info("🗑️ [V17 PENDING CANCELLED] %s trigger $%.2f invalidated: confluence flipped to %+.1f." % (
+                        direction, _tg, live_score))
+                    del store[direction]
+                    continue
+                if direction == "SELL" and live_score > V17_SCORE_MIN:
+                    logger.info("🗑️ [V17 PENDING CANCELLED] %s trigger $%.2f invalidated: confluence flipped to %+.1f." % (
+                        direction, _tg, live_score))
+                    del store[direction]
+                    continue
+            ok, reason = self._v17_confirm_release(
+                pending, current_price, spread, m5_candle, kalman_vel, conf, _is_news)
+            if not ok:
+                logger.debug(f"V17 pending {direction} not released: {reason}")
+                continue
+            try:
+                _ws = float((signal_data or {}).get("mtf_summary", {}).get("weighted_score", 0.0) or 0.0)
+            except Exception:
+                _ws = 0.0
+            _macro_aligned = (_ws >= 0) if direction == "BUY" else (_ws <= 0)
+            _tp_dist = abs(float(pending.get("tp", 0.0) or 0.0) - float(current_price or 0.0))
+            sp_ok, sp_tier, sp_reason = self._v15_spread_tier(float(spread), float(confidence), _macro_aligned, _tp_dist)
+            if not sp_ok:
+                logger.warning(f"🛡️ [V17 PENDING RELEASED] blocked at release time: {sp_reason}")
+                return (None, sp_reason)
+            del store[direction]
+            logger.info("🚀 [V17 PENDING RELEASED] %s %s trigger $%.2f @ $%.2f SL $%.2f TP $%.2f (%.1fR) lot %.2f spread $%.2f [%s] [%s]" % (
+                direction, pending.get("kind", "STOP"), pending["trigger"],
+                float(current_price or 0.0), pending["sl"], pending["tp"],
+                pending["rr"], float(pending.get("lot", 0.01) or 0.01),
+                float(spread or 0.0), sp_tier, reason))
+            logger.info("📊 [V17 CONFLUENCE] %s released on cluster $%.2f (%d tools: %s) score %+.1f H1 %s" % (
+                direction, pending.get("cluster_price", 0.0),
+                pending.get("cluster_tool_count", 0),
+                ",".join(pending.get("cluster_tools", []) or []),
+                float(pending.get("score", 0.0) or 0.0),
+                str((conf or {}).get("h1_direction", "?"))))
+            return (pending, reason)
+        return (None, "V17 pending armed but not confirmed")
+
+    def _v17_cycle(self, signal_data, current_price, spread, confidence):
+        """One V17 cycle: release armed pendings, then arm fresh cluster
+        pendings from the live matrix. Returns a released pending dict
+        or None. Never raises; V17_ENABLED=False returns None at once."""
+        if not V17_ENABLED:
+            return None
+        try:
+            conf, clusters = self._v17_confluence(signal_data)
+        except Exception as _e:
+            logger.debug(f"V17 cycle note: {_e}")
+            return None
+        released = None
+        if getattr(self, "_v17_pending", None):
+            try:
+                released, _reason = self._v17_try_release_pending(
+                    signal_data, current_price, spread, confidence, conf)
+            except Exception as _e:
+                logger.debug(f"V17 release note: {_e}")
+                released = None
+        if released is not None:
+            return released
+        # Arm fresh pendings from clusters when the matrix leans a way.
+        if not conf or not conf.get("valid") or not clusters:
+            return None
+        try:
+            score = float(conf.get("score", 0.0) or 0.0)
+        except Exception:
+            return None
+        if score >= V17_SCORE_MIN:
+            direction = "BUY"
+        elif score <= -V17_SCORE_MIN:
+            direction = "SELL"
+        else:
+            return None
+        try:
+            price = float(current_price or 0.0)
+        except Exception:
+            return None
+        # Bullish context: cluster below price = BUY LIMIT (retracement),
+        # cluster above price = BUY STOP (breakout). Bearish mirrored.
+        # Pick the nearest cluster in each case (clusters are sorted by
+        # tool count, so prefer the strongest cluster first).
+        best = None
+        if direction == "BUY":
+            below = [c for c in clusters if float(c.get("price", 0.0) or 0.0) < price]
+            above = [c for c in clusters if float(c.get("price", 0.0) or 0.0) > price]
+            if below:
+                best = max(below, key=lambda c: (c.get("tool_count", 0), -abs(float(c.get("price", 0.0)) - price)))
+            elif above:
+                best = min(above, key=lambda c: (abs(float(c.get("price", 0.0)) - price), -c.get("tool_count", 0)))
+        else:
+            above = [c for c in clusters if float(c.get("price", 0.0) or 0.0) > price]
+            below = [c for c in clusters if float(c.get("price", 0.0) or 0.0) < price]
+            if above:
+                best = max(above, key=lambda c: (c.get("tool_count", 0), -abs(float(c.get("price", 0.0)) - price)))
+            elif below:
+                best = min(below, key=lambda c: (abs(float(c.get("price", 0.0)) - price), -c.get("tool_count", 0)))
+        if not best:
+            return None
+        try:
+            self._v17_arm_pending(direction, best, price, signal_data, conf, "cluster-cycle")
+        except Exception as _e:
+            logger.debug(f"V17 arm note: {_e}")
+        return None
+
     def _validate_exhaustion_top_bottom(
         self,
         direction: str,
@@ -2340,6 +2865,40 @@ class QuantGoldExecutionEngine:
                     if _armed16 is not None:
                         logger.info(f"📰 [V16 NEWS ARM] {action} signal armed as pending during {_v16_phase} ({_v16_ev or 'red-folder event'}) instead of a market order.")
                         return {"status": "V16_NEWS_ARMED", "reason": f"V16 news window {_v16_phase}: pending armed, release on structure confirmation"}
+
+            # V17: Confluence Cluster pendings (TV Matrix, cleaned).
+            # Runs ONLY when V16 did not release (never two trades in one
+            # cycle). Every cycle it (1) tries to release an armed V17
+            # pending - release needs V16 conditions + confluence score
+            # >= 35 + H1 agrees + RRR >= 2.0 + news spread <= $1.80 -
+            # and (2) arms fresh cluster pendings (>=3 tools agree) from
+            # the live M15/H1 matrix. V17_ENABLED=False = exact V16
+            # behaviour: this whole block is skipped.
+            _v17_released = None
+            if V17_ENABLED and _v16_released is None:
+                try:
+                    _v17_released = self._v17_cycle(
+                        signal_data, current_price,
+                        float(signal_data.get("spread", 0.50) or 0.50), confidence)
+                except Exception as _e_v17:
+                    logger.debug(f"V17 cycle note: {_e_v17}")
+                    _v17_released = None
+            if _v17_released is not None:
+                action = str(_v17_released.get("direction", action)).upper()
+                confidence = max(confidence, V17_CONF_MIN)
+                signal_data["sl"] = float(_v17_released["sl"])
+                _tp_v17 = float(_v17_released["tp"])
+                _tp2_v17 = float(_v17_released.get("tp2", _tp_v17) or _tp_v17)
+                signal_data["tp1"] = _tp_v17
+                signal_data["tp2"] = _tp2_v17
+                _tp1_step = abs(_tp_v17 - current_price)
+                _tp1_sign = 1 if action == "BUY" else -1
+                signal_data["tp3"] = round(_tp_v17 + 1.0 * _tp1_step * _tp1_sign, 2)
+                signal_data["v17_lot"] = float(_v17_released.get("lot", 0.01) or 0.01)
+                signal_data["v17_cluster"] = str(_v17_released.get("cluster_price", ""))
+                sl_val = float(_v17_released["sl"])
+                sl_dist = abs(current_price - sl_val)
+                logger.info("🛡️ [V17 BLOCK REMOVED] Cluster pending release bypasses M15 Structure + Conviction Gate + V18/V17/V13 entry gates (cluster + score + H1 + RRR re-verified at release).")
 
             # Check if an immediate Agile Reversal Flip was triggered by 360° Surveillance
             pending_rev = getattr(self, "_pending_reversal_action", None)
