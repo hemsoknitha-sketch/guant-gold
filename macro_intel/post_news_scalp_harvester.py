@@ -126,8 +126,14 @@ class PostNewsScalpHarvester:
     def evaluate_news_scalp_setup(
         cls,
         epic: str,
-        engine: Optional[Any] = None
+        engine: Optional[Any] = None,
+        pending_release: bool = False
     ) -> Dict[str, Any]:
+        # V16: pending_release=True means this call gates a V16 pending
+        # order that was armed in RAM before the release. The 150s toxic
+        # freeze is bypassed ONLY for that path (see Pillar 1 below) -
+        # the freeze itself is NOT deleted and still applies to every
+        # ordinary post-news scalp evaluation.
         """
         Evaluates whether an institutional post-news scalp setup exists on a specific asset.
         Enforces Zero Toxic Flow, Live Spread Normalization, and ICT/SMC Reversal or Displacement.
@@ -156,7 +162,12 @@ class PostNewsScalpHarvester:
         seconds_since = minutes_since * 60.0
 
         # Step 2: Pillar 1 - Zero Toxic Flow Shield (First 2.5m / 150s Freeze)
-        if seconds_since < TOXIC_ZONE_SECONDS:
+        # V16: the freeze is bypassed ONLY when this call gates a V16
+        # pending release (pending_release=True). The pending was armed
+        # in RAM before the release and its release is still gated by
+        # spread + structure confirmation + the hard safeties. Ordinary
+        # post-news scalps still hit the freeze exactly as before.
+        if seconds_since < TOXIC_ZONE_SECONDS and not pending_release:
             remaining_toxic = int(TOXIC_ZONE_SECONDS - seconds_since)
             return {
                 "epic": resolved_epic,
@@ -165,6 +176,8 @@ class PostNewsScalpHarvester:
                 "minutes_since": minutes_since,
                 "event_name": event_name
             }
+        if seconds_since < TOXIC_ZONE_SECONDS and pending_release:
+            logger.info(f"🛡️ [V16 BLOCK REMOVED] 150s toxic freeze bypassed for V16 pending release ({seconds_since:.0f}s since release; spread-gated release only).")
 
         # Window expires at 15 minutes post-event
         if minutes_since > 15.0:
@@ -518,8 +531,10 @@ def is_news_scalp_enabled(chat_id: Optional[int] = None) -> bool:
 def set_news_scalp_enabled(enabled: bool, chat_id: Optional[int] = None) -> None:
     PostNewsScalpHarvester.set_news_scalp_enabled(enabled, chat_id)
 
-def evaluate_news_scalp_setup(epic: str, engine: Optional[Any] = None) -> Dict[str, Any]:
-    return PostNewsScalpHarvester.evaluate_news_scalp_setup(epic, engine)
+def evaluate_news_scalp_setup(epic: str, engine: Optional[Any] = None, pending_release: bool = False) -> Dict[str, Any]:
+    # V16: pending_release=True bypasses the 150s toxic freeze only (see
+    # PostNewsScalpHarvester.evaluate_news_scalp_setup, Pillar 1).
+    return PostNewsScalpHarvester.evaluate_news_scalp_setup(epic, engine, pending_release=pending_release)
 
 async def scan_and_execute_news_scalps_async(app: Optional[Any] = None, engine: Optional[Any] = None) -> List[Dict[str, Any]]:
     return await PostNewsScalpHarvester.scan_and_execute_news_scalps_async(app, engine)

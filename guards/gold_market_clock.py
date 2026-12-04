@@ -123,3 +123,23 @@ def get_v15_session_profile(now_utc: Optional[datetime] = None) -> Dict[str, Any
     if session in ("LONDON_NY_OVERLAP", "LONDON", "NEW_YORK"):
         return {"session": session, "mode": "HOLD", "partial1_pts": 2.50, "partial1_usd": 1.50, "hold_target_pts": 5.00}
     return {"session": session, "mode": "SCALP", "partial1_pts": 1.50, "partial1_usd": 1.00, "hold_target_pts": 2.00}
+
+# ===== V16 (2026-12-04): market hours never block a pending release =====
+def get_v16_release_window(now_utc=None) -> Dict[str, Any]:
+    """V16: session / market-hour state for a pending release.
+
+    A pending release is NEVER blocked by the session or the market
+    clock. The clock still reports the session (for the V15 regime
+    short-vs-hold profile), but release is gated only by spread +
+    structure confirmation + the hard safeties (spread <= $3.00,
+    lot cap, margin rules, V15 rescue cut).
+    """
+    try:
+        st = get_gold_market_state(now_utc)
+        session = str(getattr(st, "session_name", "") or "UNKNOWN")
+        is_open = bool(getattr(st, "is_open", True))
+    except Exception:
+        session, is_open = "UNKNOWN", True
+    return {"session": session, "is_open": is_open, "release_allowed": True,
+            "reason": "V16: session/market-hour blocks removed for pending release"}
+

@@ -1317,3 +1317,29 @@ def get_v15_post_news_window() -> Dict[str, Any]:
         return {"active": False, "seconds_since": round(secs, 1), "event_name": str(bo.get("event_name", "")), "reason": "POST_EVENT older than 60s"}
     except Exception as e:
         return {"active": False, "seconds_since": -1.0, "event_name": "", "reason": f"check failed: {e}"}
+
+
+# ===== V16 (2026-12-04): news-arm window =====
+def get_v16_news_arm_window() -> Dict[str, Any]:
+    """V16: returns the news-arm window state for the engine.
+
+    {"arm": bool, "phase": str, "event_name": str, "reason": str}.
+    arm is True during PRE_EVENT (30 min before), POST_EVENT and
+    PRESS_CONFERENCE_LIVE (and the feed-offline fail-safe window).
+    The blackout itself is NOT deleted: check_red_folder_blackout
+    still reports it. V16 only changes what the ENGINE does with it -
+    during the window signals ARM pending orders in RAM instead of
+    opening market orders; release is gated by spread + structure
+    confirmation + the hard safeties, never by the blackout.
+    """
+    try:
+        bo = check_red_folder_blackout() or {}
+    except Exception as e:
+        return {"arm": False, "phase": "NORMAL", "event_name": "", "reason": f"check failed: {e}"}
+    phase = str(bo.get("phase", "NORMAL") or "NORMAL").upper()
+    arm = phase in ("PRE_EVENT", "POST_EVENT", "PRESS_CONFERENCE_LIVE", "FAIL_SAFE_ECONOMIC_STANDBY")
+    if arm:
+        return {"arm": True, "phase": phase, "event_name": str(bo.get("event_name", "") or ""),
+                "reason": "V16 news window: signals ARM pendings, release on structure confirmation"}
+    return {"arm": False, "phase": phase, "event_name": str(bo.get("event_name", "") or ""),
+            "reason": "NORMAL: no news window"}

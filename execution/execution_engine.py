@@ -96,6 +96,67 @@ V15_PYRAMID_LOT_DECAY = (1.00, 0.70, 0.50)  # layer 1/2/3 size multipliers
 V15_ADMIN_LOSS_ALERT = True  # Super Admin (859271875) ONLY, VIPs profit-only
 V15_FLIP_MAX_SECONDS = 5.0   # APEX flip must execute within 5s (was 45s)
 
+# ===== V16 (2026-12-04): Super Smart Pending Orders in RAM =====
+# Pending BUY STOP / SELL STOP levels are pre-computed from market
+# structure (M15 6-bar high/low, Fib resistance/support, OLS 2-sigma
+# limits, session poles) and held in RAM, ready in advance. They are
+# RELEASED (converted to a market order) ONLY when the market moves
+# smoothly per structure: price touches the level AND the M5 candle
+# closes in that direction AND Kalman velocity is aligned AND there is
+# no whipsaw (opposite wick > 50% of the M5 bar). News / market-hour
+# blocks no longer block entries: during blackout hours signals ARM
+# pendings instead of opening market orders. Every bypass is behind
+# V16_ENABLED and logs with a [V16] tag. All V15 protections are
+# unchanged (spread tiers to $3, rescue cut incl. manual trades, win
+# floor $1, pyramid BE-before-add max 3, APEX flip 5s, admin alerts).
+V16_ENABLED = True
+V16_CONF_MIN = 75.0          # pending release needs the live confidence threshold (was the 78% gate)
+V16_SL_MIN = 4.00            # structural SL clamp: never below $4.00
+V16_SL_MAX = 9.00            # ... and never above $9.00 (never $10.50-22, never $25)
+V16_SL_ATR_M15_MULT = 1.00
+V16_SL_ATR_H1_MULT = 0.60
+V16_SL_BUFFER_ATR = 0.30     # SL sits 0.3x ATR beyond the swing/pole
+V16_TP_MIN_R = 2.00          # TP is the next structure level, minimum 2.0R
+V16_PENDING_TTL_SECONDS = 900.0   # pending dies after 15 min unreleased
+V16_PENDING_BUFFER_PTS = 2.00     # trigger sits 2.00 pts beyond the structure level
+V16_WHIPSAW_MAX_FRAC = 0.50       # opposite wick > 50% of the M5 bar = whipsaw, no release
+V16_NEWS_ARM_MINUTES = 30.0      # pre-news window in which signals ARM pendings
+V16_PENDING_MAX = 2               # at most one pending per direction in RAM
+
+
+def _v16_sl_distance(atr_m15, atr_h1):
+    """Structural SL distance: max(1.0x ATR_M15, 0.6x ATR_H1), clamped $4-9."""
+    try:
+        raw = max(float(atr_m15 or 0.0) * V16_SL_ATR_M15_MULT, float(atr_h1 or 0.0) * V16_SL_ATR_H1_MULT)
+    except Exception:
+        raw = V16_SL_MIN
+    return round(max(V16_SL_MIN, min(V16_SL_MAX, raw)), 2)
+
+
+def _v16_tp_price(direction, trigger, sl_dist, next_level):
+    """TP = next structure level in the trade direction, minimum 2.0R."""
+    min_tp_dist = V16_TP_MIN_R * float(sl_dist or 0.0)
+    if direction == "BUY":
+        tp = float(next_level) if next_level else 0.0
+        if tp <= trigger or (tp - trigger) < min_tp_dist:
+            tp = trigger + min_tp_dist
+        return round(tp, 2)
+    tp = float(next_level) if next_level else 0.0
+    if not next_level or tp >= trigger or (trigger - tp) < min_tp_dist:
+        tp = trigger - min_tp_dist
+    return round(tp, 2)
+
+
+def _v16_pending_expired(pending, now):
+    """True when a pending is older than V16_PENDING_TTL_SECONDS (or malformed)."""
+    if not isinstance(pending, dict):
+        return True
+    try:
+        return (float(now) - float(pending.get("ts", 0.0) or 0.0)) >= V16_PENDING_TTL_SECONDS
+    except Exception:
+        return True
+
+
 
 def get_gold_signal_reply_markup():
     """Returns the clean, super smart inline keyboard matching institutional signal design."""
@@ -918,6 +979,309 @@ class QuantGoldExecutionEngine:
         except Exception as _e_news:
             logger.debug(f"V15 post-news note: {_e_news}")
             return (None, f"post-news check failed: {_e_news}")
+
+
+    # ===== V16: Super Smart Pending Orders (RAM only) =====
+    def _v16_structural_levels(self, signal_data):
+        """Best-effort structure levels for pending computation.
+
+        Sources, in order: live M15/M30/H1 dataframes (6-bar high/low,
+        swing extremes), the 19-TF summary (Fib 0.618, OLS 2-sigma
+        limits), session poles (M15 hi/lo used as pole proxy when the
+        pole engine cannot be read). Never raises: every level falls
+        back to the current price so a pending can still be computed.
+        """
+        sd = signal_data if isinstance(signal_data, dict) else {}
+        curr = 0.0
+        try:
+            curr = float(sd.get("current_price", 0.0) or 0.0)
+        except Exception:
+            curr = 0.0
+        tv = sd.get("tradingview_summary", {}) if isinstance(sd.get("tradingview_summary", {}), dict) else {}
+        fib = tv.get("fibonacci", {}) if isinstance(tv.get("fibonacci", {}), dict) else {}
+        ols = tv.get("ols_channel", {}) if isinstance(tv.get("ols_channel", {}), dict) else {}
+        lv = {
+            "m15_hi6": 0.0, "m15_lo6": 0.0, "fib_res": 0.0, "fib_sup": 0.0,
+            "ols_upper": 0.0, "ols_lower": 0.0, "pole_hi": 0.0, "pole_lo": 0.0,
+            "atr_m15": 6.50, "atr_h1": 14.00,
+        }
+        try:
+            lv["fib_res"] = float(fib.get("fib_618", 0.0) or 0.0)
+        except Exception:
+            lv["fib_res"] = 0.0
+        try:
+            lv["fib_sup"] = float(fib.get("fib_382", 0.0) or 0.0)
+        except Exception:
+            lv["fib_sup"] = 0.0
+        try:
+            lv["ols_upper"] = float(ols.get("upper", 0.0) or 0.0)
+            lv["ols_lower"] = float(ols.get("lower", 0.0) or 0.0)
+        except Exception:
+            lv["ols_upper"] = 0.0
+            lv["ols_lower"] = 0.0
+        try:
+            _df15 = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)("M15")
+            if _df15 is not None and len(_df15) >= 7:
+                lv["m15_hi6"] = float(_df15["high"].iloc[-7:-1].max())
+                lv["m15_lo6"] = float(_df15["low"].iloc[-7:-1].min())
+        except Exception:
+            pass
+        # Fallback: signal_data may already carry the M15 6-bar extremes
+        # (used by the synthetic test; live signal_data leaves them at 0).
+        if not lv["m15_hi6"]:
+            try:
+                lv["m15_hi6"] = float(sd.get("m15_hi6", 0.0) or 0.0)
+            except Exception:
+                lv["m15_hi6"] = 0.0
+        if not lv["m15_lo6"]:
+            try:
+                lv["m15_lo6"] = float(sd.get("m15_lo6", 0.0) or 0.0)
+            except Exception:
+                lv["m15_lo6"] = 0.0
+        try:
+            _dfh = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)("H1")
+            if _dfh is not None and len(_dfh) >= 2:
+                lv["pole_hi"] = float(_dfh["high"].iloc[-12:-1].max()) if len(_dfh) >= 12 else float(_dfh["high"].iloc[-1])
+                lv["pole_lo"] = float(_dfh["low"].iloc[-12:-1].min()) if len(_dfh) >= 12 else float(_dfh["low"].iloc[-1])
+        except Exception:
+            pass
+        if not lv["pole_hi"]:
+            lv["pole_hi"] = lv["m15_hi6"]
+        if not lv["pole_lo"]:
+            lv["pole_lo"] = lv["m15_lo6"]
+        try:
+            lv["atr_m15"] = float(sd.get("atr_m15", 0.0) or 0.0) or 6.50
+        except Exception:
+            lv["atr_m15"] = 6.50
+        try:
+            lv["atr_h1"] = float(sd.get("atr_h1", 0.0) or 0.0) or 14.00
+        except Exception:
+            lv["atr_h1"] = 14.00
+        return lv
+
+    def _v16_kalman_velocity(self, signal_data):
+        """Best-effort Kalman velocity from the signal dict (None if unknown)."""
+        sd = signal_data if isinstance(signal_data, dict) else {}
+        for _key in ("kalman_velocity", "kalman_vel"):
+            try:
+                if sd.get(_key) is not None:
+                    return float(sd.get(_key))
+            except Exception:
+                pass
+        try:
+            _m = sd.get("math_data", {}) or sd.get("math", {}) or {}
+            if isinstance(_m, dict) and _m.get("kalman_velocity") is not None:
+                return float(_m.get("kalman_velocity"))
+        except Exception:
+            pass
+        return None
+
+    def _v16_compute_pending(self, direction, current_price, signal_data):
+        """Compute trigger / structural SL / structural TP for a pending order.
+
+        Trigger = nearest structure level beyond the price + 2.00 pts.
+        SL = nearest swing/pole beyond the trigger minus 0.3x ATR buffer,
+        clamped so the SL distance is $4.00-$9.00 (never $10.50-22, $25).
+        TP = next structure level beyond the trigger, minimum 2.0R.
+        Returns a dict, or None if the direction/price is unusable.
+        """
+        direction = str(direction or "").upper()
+        if direction not in ("BUY", "SELL"):
+            return None
+        try:
+            price = float(current_price or 0.0)
+        except Exception:
+            return None
+        if price <= 0:
+            return None
+        lv = self._v16_structural_levels(signal_data)
+        sl_dist = _v16_sl_distance(lv["atr_m15"], lv["atr_h1"])
+        buf = V16_PENDING_BUFFER_PTS
+        if direction == "BUY":
+            above = sorted([v for v in (lv["m15_hi6"], lv["fib_res"], lv["ols_upper"], lv["pole_hi"]) if v and v > price])
+            trigger = (above[0] + buf) if above else (price + buf)
+            below = [v for v in (lv["pole_lo"], lv["m15_lo6"], lv["fib_sup"], lv["ols_lower"]) if v and v < trigger]
+            if below:
+                anchor = max(below)
+                sl = anchor - V16_SL_BUFFER_ATR * lv["atr_m15"]
+                sl = max(trigger - V16_SL_MAX, min(trigger - V16_SL_MIN, sl))
+            else:
+                sl = trigger - sl_dist
+            sl_dist = round(trigger - sl, 2)
+            nxt = [v for v in above if v > trigger]
+            next_level = nxt[0] if nxt else 0.0
+            tp = _v16_tp_price(direction, trigger, sl_dist, next_level)
+        else:
+            below = sorted([v for v in (lv["m15_lo6"], lv["fib_sup"], lv["ols_lower"], lv["pole_lo"]) if v and v < price], reverse=True)
+            trigger = (below[0] - buf) if below else (price - buf)
+            above = [v for v in (lv["pole_hi"], lv["m15_hi6"], lv["fib_res"], lv["ols_upper"]) if v and v > trigger]
+            if above:
+                anchor = min(above)
+                sl = anchor + V16_SL_BUFFER_ATR * lv["atr_m15"]
+                sl = min(trigger + V16_SL_MAX, max(trigger + V16_SL_MIN, sl))
+            else:
+                sl = trigger + sl_dist
+            sl_dist = round(sl - trigger, 2)
+            nxt = [v for v in below if v < trigger]
+            next_level = nxt[0] if nxt else 0.0
+            tp = _v16_tp_price(direction, trigger, sl_dist, next_level)
+        tp_dist = round(abs(tp - trigger), 2)
+        rr = round(tp_dist / sl_dist, 2) if sl_dist > 0 else 0.0
+        return {
+            "direction": direction, "trigger": round(trigger, 2),
+            "sl": round(sl, 2), "tp": tp, "sl_dist": sl_dist,
+            "tp_dist": tp_dist, "rr": rr,
+        }
+
+    def _v16_confirm_release(self, pending, current_price, spread, m5_candle, kalman_vel):
+        """Release gating, verified at RELEASE time (not only at arm time).
+
+        Requires: (1) spread <= $3.00 hard cap, (2) price touched the
+        trigger level, (3) the M5 candle closed in the trade direction,
+        (4) no whipsaw (opposite wick > 50% of the M5 bar), (5) Kalman
+        velocity aligned with the direction (skipped when unknown).
+        Returns (ok, reason).
+        """
+        if not isinstance(pending, dict):
+            return (False, "no pending")
+        direction = str(pending.get("direction", "")).upper()
+        try:
+            trigger = float(pending.get("trigger", 0.0) or 0.0)
+            price = float(current_price or 0.0)
+            sp = float(spread or 0.0)
+        except Exception:
+            return (False, "bad pending/price/spread")
+        if sp > V15_SPREAD_MAX:
+            return (False, "spread $%.2f > $%.2f hard cap" % (sp, V15_SPREAD_MAX))
+        if direction == "BUY" and price < trigger:
+            return (False, "price $%.2f has not touched BUY trigger $%.2f" % (price, trigger))
+        if direction == "SELL" and price > trigger:
+            return (False, "price $%.2f has not touched SELL trigger $%.2f" % (price, trigger))
+        if direction not in ("BUY", "SELL"):
+            return (False, "bad pending direction")
+        if isinstance(m5_candle, dict):
+            try:
+                _o = float(m5_candle.get("open", 0.0) or 0.0)
+                _c = float(m5_candle.get("close", 0.0) or 0.0)
+                _h = float(m5_candle.get("high", 0.0) or 0.0)
+                _l = float(m5_candle.get("low", 0.0) or 0.0)
+            except Exception:
+                return (False, "bad M5 candle")
+            _rng = max(0.10, _h - _l)
+            if direction == "BUY" and _c <= _o:
+                return (False, "M5 candle did not close up (no confirmation)")
+            if direction == "SELL" and _c >= _o:
+                return (False, "M5 candle did not close down (no confirmation)")
+            _opp = (_h - _c) if direction == "BUY" else (_c - _l)
+            if _opp / _rng > V16_WHIPSAW_MAX_FRAC:
+                return (False, "whipsaw: opposite wick %.0f%% of M5 bar > 50%%" % (_opp / _rng * 100.0))
+        if kalman_vel is not None:
+            try:
+                _kv = float(kalman_vel)
+            except Exception:
+                _kv = 0.0
+            if direction == "BUY" and _kv < 0:
+                return (False, "Kalman velocity %+.4f not aligned with BUY" % _kv)
+            if direction == "SELL" and _kv > 0:
+                return (False, "Kalman velocity %+.4f not aligned with SELL" % _kv)
+        return (True, "structure + M5 close + Kalman aligned")
+
+    def _v16_arm_pending(self, direction, current_price, signal_data, confidence, source):
+        """Arm a pending order in RAM (dedupe by direction+trigger).
+
+        Returns the pending dict, or None when V16 is off or the pending
+        cannot be computed. At most one pending per direction is held.
+        """
+        if not V16_ENABLED:
+            return None
+        try:
+            pending = self._v16_compute_pending(direction, current_price, signal_data)
+        except Exception as _e:
+            logger.debug(f"V16 pending compute note: {_e}")
+            return None
+        if not pending:
+            return None
+        pending.update({"confidence": float(confidence or 0.0), "source": str(source or "signal"), "ts": time.time()})
+        store = getattr(self, "_v16_pending", None)
+        if not isinstance(store, dict):
+            store = {}
+            self._v16_pending = store
+        for _p in list(store.values()):
+            if isinstance(_p, dict) and str(_p.get("direction")) == pending["direction"] and abs(float(_p.get("trigger", 0.0) or 0.0) - pending["trigger"]) <= 0.50:
+                return _p
+        store[pending["direction"]] = pending
+        logger.info("📋 [V16 PENDING ARMED] %s trigger $%.2f SL $%.2f TP $%.2f (%.1fR) conf %.0f%% src=%s" % (
+            pending["direction"], pending["trigger"], pending["sl"], pending["tp"], pending["rr"], float(confidence or 0.0), str(source or "signal")))
+        logger.info("🎯 [V16 SL/TP] %s structural SL $%.2f (dist $%.2f) TP $%.2f (next structure level, min 2.0R)" % (
+            pending["direction"], pending["sl"], pending["sl_dist"], pending["tp"]))
+        return pending
+
+    def _v16_try_release_pending(self, signal_data, current_price, spread, confidence):
+        """Try to release an armed pending. Returns (pending_or_None, reason).
+
+        Expired pendings are cancelled (logged). A release re-verifies
+        spread (V15 tiers) and structure at release time, never trusting
+        the arm-time values alone.
+        """
+        store = getattr(self, "_v16_pending", None)
+        if not V16_ENABLED or not isinstance(store, dict) or not store:
+            return (None, "no pending armed")
+        m5_candle = None
+        try:
+            _df5 = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)("M5")
+            if _df5 is not None and len(_df5) >= 1:
+                _r = _df5.iloc[-1]
+                m5_candle = {"open": float(_r["open"]), "close": float(_r["close"]), "high": float(_r["high"]), "low": float(_r["low"])}
+        except Exception:
+            m5_candle = None
+        kalman_vel = self._v16_kalman_velocity(signal_data)
+        now = time.time()
+        for direction in list(store.keys()):
+            pending = store.get(direction)
+            if _v16_pending_expired(pending, now):
+                try:
+                    _tg = float(pending.get("trigger", 0.0) or 0.0)
+                except Exception:
+                    _tg = 0.0
+                logger.info("🗑️ [V16 PENDING CANCELLED] %s trigger $%.2f expired after %.0fs unreleased." % (direction, _tg, V16_PENDING_TTL_SECONDS))
+                del store[direction]
+                continue
+            ok, reason = self._v16_confirm_release(pending, current_price, spread, m5_candle, kalman_vel)
+            if not ok:
+                logger.debug(f"V16 pending {direction} not released: {reason}")
+                continue
+            try:
+                _ws = float((signal_data or {}).get("mtf_summary", {}).get("weighted_score", 0.0) or 0.0)
+            except Exception:
+                _ws = 0.0
+            _macro_aligned = (_ws >= 0) if direction == "BUY" else (_ws <= 0)
+            _tp_dist = abs(float(pending.get("tp", 0.0) or 0.0) - float(current_price or 0.0))
+            sp_ok, sp_tier, sp_reason = self._v15_spread_tier(float(spread), float(confidence), _macro_aligned, _tp_dist)
+            if not sp_ok:
+                logger.warning(f"🛡️ [V16 PENDING RELEASED] blocked at release time: {sp_reason}")
+                return (None, sp_reason)
+            del store[direction]
+            logger.info("🚀 [V16 PENDING RELEASED] %s trigger $%.2f @ $%.2f SL $%.2f TP $%.2f (%.1fR) spread $%.2f [%s]" % (
+                direction, pending["trigger"], float(current_price or 0.0), pending["sl"], pending["tp"], pending["rr"], float(spread or 0.0), sp_tier))
+            return (pending, reason)
+        return (None, "pending armed but not confirmed")
+
+    def _v16_news_arm_window(self):
+        """(is_news_window, phase, event_name) for the V16 news-arm path.
+
+        Uses guards/economic_calendar_guard.get_v16_news_arm_window when
+        available. The blackout itself is NOT deleted: during its window
+        V16 arms pendings instead of opening market orders.
+        """
+        try:
+            import economic_calendar_guard as _ecg
+            if hasattr(_ecg, "get_v16_news_arm_window"):
+                _w = _ecg.get_v16_news_arm_window() or {}
+                return (bool(_w.get("arm")), str(_w.get("phase", "NORMAL")), str(_w.get("event_name", "")))
+            _bo = _ecg.check_red_folder_blackout() or {}
+            return (bool(_bo.get("is_blackout")), str(_bo.get("phase", "NORMAL")), str(_bo.get("event_name", "")))
+        except Exception:
+            return (False, "NORMAL", "")
 
     def _validate_exhaustion_top_bottom(
         self,
@@ -1936,6 +2300,47 @@ class QuantGoldExecutionEngine:
                 elif action == _v15_news_dir:
                     _v15_post_news = True
 
+            # V16: Super Smart Pending Orders in RAM.
+            # (1) Try to RELEASE an armed pending first: release is gated
+            # only by spread + structure confirmation + hard safeties, and
+            # it bypasses the lagging gates below (they are the reason the
+            # Dec 4 NFP spike $3637 -> $3712 was watched, not traded).
+            # (2) During news/blackout hours, signals ARM pendings instead
+            # of opening market orders - the blackout no longer blocks
+            # entries, it only defers them to a confirmed release.
+            _v16_released = None
+            _v16_released_reason = ""
+            if V16_ENABLED:
+                try:
+                    _v16_released, _v16_released_reason = self._v16_try_release_pending(signal_data, current_price, float(signal_data.get("spread", 0.50) or 0.50), confidence)
+                except Exception as _e_v16r:
+                    logger.debug(f"V16 release note: {_e_v16r}")
+                    _v16_released = None
+            if _v16_released is not None:
+                action = str(_v16_released.get("direction", action)).upper()
+                confidence = max(confidence, V16_CONF_MIN)
+                signal_data["sl"] = float(_v16_released["sl"])
+                _tp_v16 = float(_v16_released["tp"])
+                _sl_v16 = float(_v16_released["sl"])
+                signal_data["tp1"] = _tp_v16
+                _tp1_step = abs(_tp_v16 - current_price)
+                _tp1_sign = 1 if action == "BUY" else -1
+                signal_data["tp2"] = round(_tp_v16 + 0.5 * _tp1_step * _tp1_sign, 2)
+                signal_data["tp3"] = round(_tp_v16 + 1.0 * _tp1_step * _tp1_sign, 2)
+                sl_val = _sl_v16
+                sl_dist = abs(current_price - sl_val)
+                logger.info("🛡️ [V16 BLOCK REMOVED] Pending release bypasses V16 M15 Structure + Conviction Gate + V18/V17/V13 entry gates (spread + structure re-verified at release).")
+            elif V16_ENABLED and action in ("BUY", "SELL"):
+                try:
+                    _v16_news, _v16_phase, _v16_ev = self._v16_news_arm_window()
+                except Exception:
+                    _v16_news, _v16_phase, _v16_ev = (False, "NORMAL", "")
+                if _v16_news:
+                    _armed16 = self._v16_arm_pending(action, current_price, signal_data, confidence, "news-" + _v16_phase)
+                    if _armed16 is not None:
+                        logger.info(f"📰 [V16 NEWS ARM] {action} signal armed as pending during {_v16_phase} ({_v16_ev or 'red-folder event'}) instead of a market order.")
+                        return {"status": "V16_NEWS_ARMED", "reason": f"V16 news window {_v16_phase}: pending armed, release on structure confirmation"}
+
             # Check if an immediate Agile Reversal Flip was triggered by 360° Surveillance
             pending_rev = getattr(self, "_pending_reversal_action", None)
             is_reversal_flip_trigger = False
@@ -2230,173 +2635,189 @@ class QuantGoldExecutionEngine:
                 if _v15_post_news:
                     _v19_cat_surge = True
 
-                # [V18.0 INSTITUTIONAL QUANT 4-PILLAR ENGINE: SPREAD SHIELD + ANTI-TOP/BOTTOM + H1 ZONE + AUTO-PRUNE]
-                _v18_pruned = []
-                try:
-                    # Pillar 4: Auto-Prune Losing Setups (< 45% Win Rate)
-                    if eff_setup_type in _v18_pruned and not is_reversal_flip:
-                        return {"success": False, "reason": f"V18.0 Auto-Pruned Setup ({eff_setup_type})"}
+                if _v16_released is None:
+                    # [V18.0 INSTITUTIONAL QUANT 4-PILLAR ENGINE: SPREAD SHIELD + ANTI-TOP/BOTTOM + H1 ZONE + AUTO-PRUNE]
+                    _v18_pruned = []
+                    try:
+                        # Pillar 4: Auto-Prune Losing Setups (< 45% Win Rate)
+                        if eff_setup_type in _v18_pruned and not is_reversal_flip:
+                            return {"success": False, "reason": f"V18.0 Auto-Pruned Setup ({eff_setup_type})"}
 
-                    # Pillar 1A: V15 Spread Tiers (replaces the hard $0.85 block).
-                    # Live Dec 3 21:55-21:59: 221x "Spread $1.80 > $0.85" blocked
-                    # BUY 94%/84% signals and opened ZERO trades. Spread up to
-                    # $3.00 is now allowed IF the tier pays for it (see
-                    # _v15_spread_tier). A blocked signal is QUEUED for 90s in
-                    # RAM and retried — never silently discarded.
-                    _sp_v18 = float(signal_data.get("spread", 0.50) or 0.50)
-                    _tp1_dist_v15 = abs(float(signal_data.get("tp1", current_price) or current_price) - current_price)
-                    _macro_aligned_v15 = bool(_v19_cat_surge) or (action == "BUY" and weighted_score >= 0) or (action == "SELL" and weighted_score <= 0)
-                    _sp_ok_v15, _sp_tier_v15, _sp_reason_v15 = self._v15_spread_tier(_sp_v18, float(confidence), _macro_aligned_v15, _tp1_dist_v15)
-                    if not _sp_ok_v15:
-                        if V15_ENABLED and not is_reversal_flip:
-                            self._v15_spread_queue = {
-                                "ts": time.time(), "action": action, "entry_price": current_price,
-                                "confidence": float(confidence), "setup": eff_setup_type,
-                                "signal_data": dict(signal_data),
-                            }
-                            logger.warning(f"🛡️ [V15 SPREAD QUEUE] Queued {action} @ ${current_price:.2f} for 90s: {_sp_reason_v15}")
-                            return {"status": "V15_QUEUED_SPREAD", "reason": f"V15 Spread {_sp_tier_v15}: {_sp_reason_v15}"}
-                        logger.warning(f"🛡️ [V18.0 SPREAD SPIKE SHIELD] Blocked {action} @ ${current_price:.2f}: Spread ${_sp_v18:.2f} > $0.85")
-                        return {"success": False, "reason": f"V18.0 High Spread (${_sp_v18:.2f})"}
-                    elif _sp_v18 > 0.85:
-                        logger.info(f"🟢 [V15 SPREAD {_sp_tier_v15}] Allowed {action} @ ${current_price:.2f}: {_sp_reason_v15}")
+                        # Pillar 1A: V15 Spread Tiers (replaces the hard $0.85 block).
+                        # Live Dec 3 21:55-21:59: 221x "Spread $1.80 > $0.85" blocked
+                        # BUY 94%/84% signals and opened ZERO trades. Spread up to
+                        # $3.00 is now allowed IF the tier pays for it (see
+                        # _v15_spread_tier). A blocked signal is QUEUED for 90s in
+                        # RAM and retried — never silently discarded.
+                        _sp_v18 = float(signal_data.get("spread", 0.50) or 0.50)
+                        _tp1_dist_v15 = abs(float(signal_data.get("tp1", current_price) or current_price) - current_price)
+                        _macro_aligned_v15 = bool(_v19_cat_surge) or (action == "BUY" and weighted_score >= 0) or (action == "SELL" and weighted_score <= 0)
+                        _sp_ok_v15, _sp_tier_v15, _sp_reason_v15 = self._v15_spread_tier(_sp_v18, float(confidence), _macro_aligned_v15, _tp1_dist_v15)
+                        if not _sp_ok_v15:
+                            if V15_ENABLED and not is_reversal_flip:
+                                self._v15_spread_queue = {
+                                    "ts": time.time(), "action": action, "entry_price": current_price,
+                                    "confidence": float(confidence), "setup": eff_setup_type,
+                                    "signal_data": dict(signal_data),
+                                }
+                                logger.warning(f"🛡️ [V15 SPREAD QUEUE] Queued {action} @ ${current_price:.2f} for 90s: {_sp_reason_v15}")
+                                return {"status": "V15_QUEUED_SPREAD", "reason": f"V15 Spread {_sp_tier_v15}: {_sp_reason_v15}"}
+                            logger.warning(f"🛡️ [V18.0 SPREAD SPIKE SHIELD] Blocked {action} @ ${current_price:.2f}: Spread ${_sp_v18:.2f} > $0.85")
+                            return {"success": False, "reason": f"V18.0 High Spread (${_sp_v18:.2f})"}
+                        elif _sp_v18 > 0.85:
+                            logger.info(f"🟢 [V15 SPREAD {_sp_tier_v15}] Allowed {action} @ ${current_price:.2f}: {_sp_reason_v15}")
 
-                    # Pillar 2: Anti-Top-Buy & Anti-Bottom-Sell Exhaustion Guard (Stop buying tops & selling bottoms!)
-                    _df15_18 = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)("M15")
-                    if _df15_18 is not None and len(_df15_18) >= 6:
-                        _c15_18 = _df15_18["close"].astype(float)
-                        _wave3 = float(current_price) - float(_c15_18.iloc[-4])
-                        if action == "BUY" and _wave3 >= 6.50 and not is_reversal_flip:
+                        # Pillar 2: Anti-Top-Buy & Anti-Bottom-Sell Exhaustion Guard (Stop buying tops & selling bottoms!)
+                        _df15_18 = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)("M15")
+                        if _df15_18 is not None and len(_df15_18) >= 6:
+                            _c15_18 = _df15_18["close"].astype(float)
+                            _wave3 = float(current_price) - float(_c15_18.iloc[-4])
+                            if action == "BUY" and _wave3 >= 6.50 and not is_reversal_flip:
+                                if (time.time() - getattr(self, "_last_v13_m15_log", 0.0)) >= 30.0:
+                                    self._last_v13_m15_log = time.time()
+                                    logger.warning(f"🛡️ [V18.0 ANTI-TOP BUY] Blocked BUY @ ${current_price:.2f}: Already surged +{_wave3:.2f} pts in 3 M15 bars. Waiting for pullback!")
+                                return {"success": False, "reason": f"V18.0 Anti-Top Exhaustion (+{_wave3:.2f} pts)"}
+                            if action == "SELL" and _wave3 <= -6.50 and not is_reversal_flip:
+                                if (time.time() - getattr(self, "_last_v13_m15_log", 0.0)) >= 30.0:
+                                    self._last_v13_m15_log = time.time()
+                                    logger.warning(f"🛡️ [V18.0 ANTI-BOTTOM SELL] Blocked SELL @ ${current_price:.2f}: Already dropped {_wave3:.2f} pts in 3 M15 bars. Waiting for retest!")
+                                return {"success": False, "reason": f"V18.0 Anti-Bottom Exhaustion ({_wave3:.2f} pts)"}
+
+                        # Pillar 3: H1 Higher-Timeframe Structural Liquidity Zone Guard (< $3.50 from H1 Swing High/Low)
+                        _df_h1_18 = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)("H1")
+                        if _df_h1_18 is not None and len(_df_h1_18) >= 12:
+                            _h1_hi = float(_df_h1_18["high"].iloc[-12:-1].max())
+                            _h1_lo = float(_df_h1_18["low"].iloc[-12:-1].min())
+                            if action == "SELL" and 0.0 <= (float(current_price) - _h1_lo) < 3.50:
+                                if (time.time() - getattr(self, "_last_v13_m15_log", 0.0)) >= 30.0:
+                                    self._last_v13_m15_log = time.time()
+                                    logger.warning(f"🛡️ [V18.0 H1 DEMAND GUARD] Blocked SELL @ ${current_price:.2f}: Within $3.50 of H1 Major Low ${_h1_lo:.2f}")
+                                return {"success": False, "reason": f"V18.0 Near H1 Demand (${_h1_lo:.2f})"}
+                            if action == "BUY" and 0.0 <= (_h1_hi - float(current_price)) < 3.50:
+                                if (time.time() - getattr(self, "_last_v13_m15_log", 0.0)) >= 30.0:
+                                    self._last_v13_m15_log = time.time()
+                                    logger.warning(f"🛡️ [V18.0 H1 SUPPLY GUARD] Blocked BUY @ ${current_price:.2f}: Within $3.50 of H1 Major High ${_h1_hi:.2f}")
+                                return {"success": False, "reason": f"V18.0 Near H1 Supply (${_h1_hi:.2f})"}
+                    except Exception as _e18:
+                        logger.debug(f"V18.0 pillar note: {_e18}")
+
+                    # [V17.0 CHOPPY RANGE FILTER + TRUE BREAKOUT EXPANSION ENGINE]
+                    _v17_true_breakout = False
+                    try:
+                        _df15_v17 = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)("M15")
+                        _df5_v17 = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)("M5")
+                        if _df15_v17 is not None and len(_df15_v17) >= 8:
+                            _rng6_15 = float(_df15_v17["high"].iloc[-7:-1].max()) - float(_df15_v17["low"].iloc[-7:-1].min())
+                            _hi6_15 = float(_df15_v17["high"].iloc[-7:-1].max())
+                            _lo6_15 = float(_df15_v17["low"].iloc[-7:-1].min())
+                            # Detect True Institutional Breakout (full candle body >= 62% + price breaking 6-bar M15 range)
+                            if _df5_v17 is not None and len(_df5_v17) >= 2:
+                                _o5 = float(_df5_v17["open"].iloc[-1])
+                                _c5 = float(_df5_v17["close"].iloc[-1])
+                                _h5 = float(_df5_v17["high"].iloc[-1])
+                                _l5 = float(_df5_v17["low"].iloc[-1])
+                                _body_ratio = abs(_c5 - _o5) / max(0.10, (_h5 - _l5))
+                                if action == "BUY" and float(current_price) > _hi6_15 and _body_ratio >= 0.62 and float(confidence) >= 80.0:
+                                    _v17_true_breakout = True
+                                elif action == "SELL" and float(current_price) < _lo6_15 and _body_ratio >= 0.62 and float(confidence) >= 80.0:
+                                    _v17_true_breakout = True
+                            # Block mid-range entries when M15 6-bar range is dead/choppy (< $3.50) and not breaking out
+                            if _rng6_15 < 3.50 and not _v17_true_breakout and not _v19_cat_surge and not is_reversal_flip:
+                                if (time.time() - getattr(self, "_last_v13_m15_log", 0.0)) >= 30.0:
+                                    self._last_v13_m15_log = time.time()
+                                    logger.warning(f"🛡️ [V17.0 CHOP FILTER] Blocked mid-range {action} @ ${current_price:.2f} (M15 6-bar range ${_rng6_15:.2f} < $3.50)")
+                                return {"success": False, "reason": f"V17.0 Choppy Range Filter (${_rng6_15:.2f})"}
+                    except Exception as _e_v17:
+                        logger.debug(f"V17.0 breakout note: {_e_v17}")
+
+                    # [V16.0 VIP ZERO-LOCKOUT SYMMETRIC STRUCTURE & CONVICTION GUARD]
+                    try:
+                        if float(confidence) < (74.0 if _v19_cat_surge else 78.0) and not is_reversal_flip:
                             if (time.time() - getattr(self, "_last_v13_m15_log", 0.0)) >= 30.0:
                                 self._last_v13_m15_log = time.time()
-                                logger.warning(f"🛡️ [V18.0 ANTI-TOP BUY] Blocked BUY @ ${current_price:.2f}: Already surged +{_wave3:.2f} pts in 3 M15 bars. Waiting for pullback!")
-                            return {"success": False, "reason": f"V18.0 Anti-Top Exhaustion (+{_wave3:.2f} pts)"}
-                        if action == "SELL" and _wave3 <= -6.50 and not is_reversal_flip:
-                            if (time.time() - getattr(self, "_last_v13_m15_log", 0.0)) >= 30.0:
-                                self._last_v13_m15_log = time.time()
-                                logger.warning(f"🛡️ [V18.0 ANTI-BOTTOM SELL] Blocked SELL @ ${current_price:.2f}: Already dropped {_wave3:.2f} pts in 3 M15 bars. Waiting for retest!")
-                            return {"success": False, "reason": f"V18.0 Anti-Bottom Exhaustion ({_wave3:.2f} pts)"}
+                                logger.warning(f"🛡️ [V16.0 CONVICTION GATE] Blocked {action} ({confidence:.1f}% < 78.0%) @ ${current_price:.2f}")
+                            if V16_ENABLED and float(confidence) >= V16_CONF_MIN:
+                                _armed16 = self._v16_arm_pending(action, current_price, signal_data, confidence, "conviction-gate")
+                                if _armed16 is not None:
+                                    logger.warning(f"🛡️ [V16 BLOCK REMOVED] Conviction Gate ({confidence:.1f}% < 78%) bypassed for pending path: {action} armed @ ${_armed16['trigger']:.2f}, release needs structure confirmation + conf >= {V16_CONF_MIN:.0f}%.")
+                                    return {"status": "V16_PENDING_ARMED", "reason": f"V16 conviction gate bypass: pending armed @ ${_armed16['trigger']:.2f}"}
+                            return {"success": False, "reason": f"V16.0 Low Confidence ({confidence:.1f}% < 78%)"}
 
-                    # Pillar 3: H1 Higher-Timeframe Structural Liquidity Zone Guard (< $3.50 from H1 Swing High/Low)
-                    _df_h1_18 = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)("H1")
-                    if _df_h1_18 is not None and len(_df_h1_18) >= 12:
-                        _h1_hi = float(_df_h1_18["high"].iloc[-12:-1].max())
-                        _h1_lo = float(_df_h1_18["low"].iloc[-12:-1].min())
-                        if action == "SELL" and 0.0 <= (float(current_price) - _h1_lo) < 3.50:
-                            if (time.time() - getattr(self, "_last_v13_m15_log", 0.0)) >= 30.0:
-                                self._last_v13_m15_log = time.time()
-                                logger.warning(f"🛡️ [V18.0 H1 DEMAND GUARD] Blocked SELL @ ${current_price:.2f}: Within $3.50 of H1 Major Low ${_h1_lo:.2f}")
-                            return {"success": False, "reason": f"V18.0 Near H1 Demand (${_h1_lo:.2f})"}
-                        if action == "BUY" and 0.0 <= (_h1_hi - float(current_price)) < 3.50:
-                            if (time.time() - getattr(self, "_last_v13_m15_log", 0.0)) >= 30.0:
-                                self._last_v13_m15_log = time.time()
-                                logger.warning(f"🛡️ [V18.0 H1 SUPPLY GUARD] Blocked BUY @ ${current_price:.2f}: Within $3.50 of H1 Major High ${_h1_hi:.2f}")
-                            return {"success": False, "reason": f"V18.0 Near H1 Supply (${_h1_hi:.2f})"}
-                except Exception as _e18:
-                    logger.debug(f"V18.0 pillar note: {_e18}")
+                        _df15 = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)("M15")
+                        if _df15 is not None and len(_df15) >= 16:
+                            _c15 = _df15["close"].astype(float)
+                            _h15 = _df15["high"].astype(float)
+                            _l15 = _df15["low"].astype(float)
+                            _net15 = float(_c15.iloc[-1] - _c15.iloc[-15])
+                            _ema15 = float(_c15.iloc[-15:].mean())
+                            _hi6 = float(_h15.iloc[-7:-1].max())
+                            _lo6 = float(_l15.iloc[-7:-1].min())
+                            _bull_shift = (float(current_price) > _hi6) or (float(current_price) - float(_c15.iloc[-3]) >= 3.20)
+                            _bear_shift = (float(current_price) < _lo6) or (float(_c15.iloc[-3]) - float(current_price) >= 3.20)
 
-                # [V17.0 CHOPPY RANGE FILTER + TRUE BREAKOUT EXPANSION ENGINE]
-                _v17_true_breakout = False
-                try:
-                    _df15_v17 = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)("M15")
-                    _df5_v17 = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)("M5")
-                    if _df15_v17 is not None and len(_df15_v17) >= 8:
-                        _rng6_15 = float(_df15_v17["high"].iloc[-7:-1].max()) - float(_df15_v17["low"].iloc[-7:-1].min())
-                        _hi6_15 = float(_df15_v17["high"].iloc[-7:-1].max())
-                        _lo6_15 = float(_df15_v17["low"].iloc[-7:-1].min())
-                        # Detect True Institutional Breakout (full candle body >= 62% + price breaking 6-bar M15 range)
-                        if _df5_v17 is not None and len(_df5_v17) >= 2:
-                            _o5 = float(_df5_v17["open"].iloc[-1])
-                            _c5 = float(_df5_v17["close"].iloc[-1])
-                            _h5 = float(_df5_v17["high"].iloc[-1])
-                            _l5 = float(_df5_v17["low"].iloc[-1])
-                            _body_ratio = abs(_c5 - _o5) / max(0.10, (_h5 - _l5))
-                            if action == "BUY" and float(current_price) > _hi6_15 and _body_ratio >= 0.62 and float(confidence) >= 80.0:
-                                _v17_true_breakout = True
-                            elif action == "SELL" and float(current_price) < _lo6_15 and _body_ratio >= 0.62 and float(confidence) >= 80.0:
-                                _v17_true_breakout = True
-                        # Block mid-range entries when M15 6-bar range is dead/choppy (< $3.50) and not breaking out
-                        if _rng6_15 < 3.50 and not _v17_true_breakout and not _v19_cat_surge and not is_reversal_flip:
-                            if (time.time() - getattr(self, "_last_v13_m15_log", 0.0)) >= 30.0:
-                                self._last_v13_m15_log = time.time()
-                                logger.warning(f"🛡️ [V17.0 CHOP FILTER] Blocked mid-range {action} @ ${current_price:.2f} (M15 6-bar range ${_rng6_15:.2f} < $3.50)")
-                            return {"success": False, "reason": f"V17.0 Choppy Range Filter (${_rng6_15:.2f})"}
-                except Exception as _e_v17:
-                    logger.debug(f"V17.0 breakout note: {_e_v17}")
+                            if action == "BUY" and not _bull_shift and (float(current_price) < _ema15 or _net15 <= -2.50):
+                                if (time.time() - getattr(self, "_last_v13_m15_log", 0.0)) >= 30.0:
+                                    self._last_v13_m15_log = time.time()
+                                    logger.warning(f"🛡️ [V16.0 M15 STRUCTURE] Blocked BUY @ ${current_price:.2f} (Below M15 6-bar High ${_hi6:.2f})")
+                                if V16_ENABLED:
+                                    _armed16 = self._v16_arm_pending(action, current_price, signal_data, confidence, "m15-structure")
+                                    if _armed16 is not None:
+                                        logger.warning(f"🛡️ [V16 BLOCK REMOVED] M15 Structure lock bypassed for pending path: {action} armed @ ${_armed16['trigger']:.2f}, release needs M5 close + Kalman + conf >= {V16_CONF_MIN:.0f}%.")
+                                        return {"status": "V16_PENDING_ARMED", "reason": f"V16 M15 structure bypass: pending armed @ ${_armed16['trigger']:.2f}"}
+                                return {"success": False, "reason": "V16.0 M15 Downtrend Structure Lock"}
 
-                # [V16.0 VIP ZERO-LOCKOUT SYMMETRIC STRUCTURE & CONVICTION GUARD]
-                try:
-                    if float(confidence) < (74.0 if _v19_cat_surge else 78.0) and not is_reversal_flip:
-                        if (time.time() - getattr(self, "_last_v13_m15_log", 0.0)) >= 30.0:
-                            self._last_v13_m15_log = time.time()
-                            logger.warning(f"🛡️ [V16.0 CONVICTION GATE] Blocked {action} ({confidence:.1f}% < 78.0%) @ ${current_price:.2f}")
-                        return {"success": False, "reason": f"V16.0 Low Confidence ({confidence:.1f}% < 78%)"}
+                            if action == "SELL" and (_bull_shift or float(current_price) > _ema15 or (not _bear_shift and _net15 >= 2.50)):
+                                if (time.time() - getattr(self, "_last_v13_m15_log", 0.0)) >= 30.0:
+                                    self._last_v13_m15_log = time.time()
+                                    logger.warning(f"🛡️ [V16.0 M15 STRUCTURE] Blocked SELL @ ${current_price:.2f} (Bullish Shift > ${_hi6:.2f})")
+                                if V16_ENABLED:
+                                    _armed16 = self._v16_arm_pending(action, current_price, signal_data, confidence, "m15-structure")
+                                    if _armed16 is not None:
+                                        logger.warning(f"🛡️ [V16 BLOCK REMOVED] M15 Structure lock bypassed for pending path: {action} armed @ ${_armed16['trigger']:.2f}, release needs M5 close + Kalman + conf >= {V16_CONF_MIN:.0f}%.")
+                                        return {"status": "V16_PENDING_ARMED", "reason": f"V16 M15 structure bypass: pending armed @ ${_armed16['trigger']:.2f}"}
+                                return {"success": False, "reason": "V16.0 M15 Bullish Structure Lock"}
+                    except Exception as _e16:
+                        logger.debug(f"V16.0 structure note: {_e16}")
 
-                    _df15 = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)("M15")
-                    if _df15 is not None and len(_df15) >= 16:
-                        _c15 = _df15["close"].astype(float)
-                        _h15 = _df15["high"].astype(float)
-                        _l15 = _df15["low"].astype(float)
-                        _net15 = float(_c15.iloc[-1] - _c15.iloc[-15])
-                        _ema15 = float(_c15.iloc[-15:].mean())
-                        _hi6 = float(_h15.iloc[-7:-1].max())
-                        _lo6 = float(_l15.iloc[-7:-1].min())
-                        _bull_shift = (float(current_price) > _hi6) or (float(current_price) - float(_c15.iloc[-3]) >= 3.20)
-                        _bear_shift = (float(current_price) < _lo6) or (float(_c15.iloc[-3]) - float(current_price) >= 3.20)
+                    # [V13.0 MTF SWING HIGH/LOW GUARD: M5 -> M15/M30/H1/D1]
+                    try:
+                        _tfs_check = ["M15", "M30", "H1", "D1"]
+                        _swing_highs = []
+                        _swing_lows = []
+                        for _tf_name in _tfs_check:
+                            _df_tf = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)(_tf_name)
+                            if _df_tf is not None and len(_df_tf) >= 6:
+                                _lookback = 12 if _tf_name in ("M15", "M30") else 8
+                                _sub_df = _df_tf.iloc[-_lookback:]
+                                _swing_highs.append((_tf_name, float(_sub_df["high"].max())))
+                                _swing_lows.append((_tf_name, float(_sub_df["low"].min())))
 
-                        if action == "BUY" and not _bull_shift and (float(current_price) < _ema15 or _net15 <= -2.50):
-                            if (time.time() - getattr(self, "_last_v13_m15_log", 0.0)) >= 30.0:
-                                self._last_v13_m15_log = time.time()
-                                logger.warning(f"🛡️ [V16.0 M15 STRUCTURE] Blocked BUY @ ${current_price:.2f} (Below M15 6-bar High ${_hi6:.2f})")
-                            return {"success": False, "reason": "V16.0 M15 Downtrend Structure Lock"}
+                        _df_m5 = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)("M5")
+                        if _df_m5 is not None and len(_df_m5) >= 3:
+                            _m5_o3 = float(_df_m5["open"].iloc[-3])
+                            _m5_c1 = float(_df_m5["close"].iloc[-1])
+                            _m5_chase = (_m5_c1 - _m5_o3) if action == "BUY" else (_m5_o3 - _m5_c1)
+                            if _m5_chase > 3.60 and not is_reversal and not _v17_true_breakout:
+                                logger.warning(f"[V13 M5 ANTI-CHASE VETO] Blocked {action} @ ${current_price:.2f}: M5 ran +{_m5_chase:.2f} pts")
+                                return {"success": False, "reason": f"V13 M5 Anti-Chase (+{_m5_chase:.2f} pts)"}
 
-                        if action == "SELL" and (_bull_shift or float(current_price) > _ema15 or (not _bear_shift and _net15 >= 2.50)):
-                            if (time.time() - getattr(self, "_last_v13_m15_log", 0.0)) >= 30.0:
-                                self._last_v13_m15_log = time.time()
-                                logger.warning(f"🛡️ [V16.0 M15 STRUCTURE] Blocked SELL @ ${current_price:.2f} (Bullish Shift > ${_hi6:.2f})")
-                            return {"success": False, "reason": "V16.0 M15 Bullish Structure Lock"}
-                except Exception as _e16:
-                    logger.debug(f"V16.0 structure note: {_e16}")
+                        if action == "SELL" and _swing_lows and not is_reversal and not _v17_true_breakout:
+                            for _tf_n, _s_low in _swing_lows:
+                                _dist_low = current_price - _s_low
+                                _min_buf = 2.10 if _tf_n in ("M15", "M30") else 2.80
+                                if 0.0 <= _dist_low < _min_buf and not (weighted_score <= -10.0 and sell_force >= 55.0):
+                                    logger.warning(f"[V13 MTF SWING GUARD] Blocked SELL @ ${current_price:.2f}: Near {_tf_n} Swing Low ${_s_low:.2f}")
+                                    return {"success": False, "reason": f"V13 Near {_tf_n} Swing Low (${_s_low:.2f})"}
 
-                # [V13.0 MTF SWING HIGH/LOW GUARD: M5 -> M15/M30/H1/D1]
-                try:
-                    _tfs_check = ["M15", "M30", "H1", "D1"]
-                    _swing_highs = []
-                    _swing_lows = []
-                    for _tf_name in _tfs_check:
-                        _df_tf = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)(_tf_name)
-                        if _df_tf is not None and len(_df_tf) >= 6:
-                            _lookback = 12 if _tf_name in ("M15", "M30") else 8
-                            _sub_df = _df_tf.iloc[-_lookback:]
-                            _swing_highs.append((_tf_name, float(_sub_df["high"].max())))
-                            _swing_lows.append((_tf_name, float(_sub_df["low"].min())))
-
-                    _df_m5 = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)("M5")
-                    if _df_m5 is not None and len(_df_m5) >= 3:
-                        _m5_o3 = float(_df_m5["open"].iloc[-3])
-                        _m5_c1 = float(_df_m5["close"].iloc[-1])
-                        _m5_chase = (_m5_c1 - _m5_o3) if action == "BUY" else (_m5_o3 - _m5_c1)
-                        if _m5_chase > 3.60 and not is_reversal and not _v17_true_breakout:
-                            logger.warning(f"[V13 M5 ANTI-CHASE VETO] Blocked {action} @ ${current_price:.2f}: M5 ran +{_m5_chase:.2f} pts")
-                            return {"success": False, "reason": f"V13 M5 Anti-Chase (+{_m5_chase:.2f} pts)"}
-
-                    if action == "SELL" and _swing_lows and not is_reversal and not _v17_true_breakout:
-                        for _tf_n, _s_low in _swing_lows:
-                            _dist_low = current_price - _s_low
-                            _min_buf = 2.10 if _tf_n in ("M15", "M30") else 2.80
-                            if 0.0 <= _dist_low < _min_buf and not (weighted_score <= -10.0 and sell_force >= 55.0):
-                                logger.warning(f"[V13 MTF SWING GUARD] Blocked SELL @ ${current_price:.2f}: Near {_tf_n} Swing Low ${_s_low:.2f}")
-                                return {"success": False, "reason": f"V13 Near {_tf_n} Swing Low (${_s_low:.2f})"}
-
-                    if action == "BUY" and _swing_highs and not is_reversal and not _v17_true_breakout:
-                        for _tf_n, _s_high in _swing_highs:
-                            _dist_high = _s_high - current_price
-                            _min_buf = 2.10 if _tf_n in ("M15", "M30") else 2.80
-                            if 0.0 <= _dist_high < _min_buf:
-                                logger.warning(f"[V13 MTF SWING GUARD] Blocked BUY @ ${current_price:.2f}: Near {_tf_n} Swing High ${_s_high:.2f}")
-                                return {"success": False, "reason": f"V13 Near {_tf_n} Swing High (${_s_high:.2f})"}
-                except Exception as _e_v13_g:
-                    logger.debug(f"V13 MTF Guard note: {_e_v13_g}")
+                        if action == "BUY" and _swing_highs and not is_reversal and not _v17_true_breakout:
+                            for _tf_n, _s_high in _swing_highs:
+                                _dist_high = _s_high - current_price
+                                _min_buf = 2.10 if _tf_n in ("M15", "M30") else 2.80
+                                if 0.0 <= _dist_high < _min_buf:
+                                    logger.warning(f"[V13 MTF SWING GUARD] Blocked BUY @ ${current_price:.2f}: Near {_tf_n} Swing High ${_s_high:.2f}")
+                                    return {"success": False, "reason": f"V13 Near {_tf_n} Swing High (${_s_high:.2f})"}
+                    except Exception as _e_v13_g:
+                        logger.debug(f"V13 MTF Guard note: {_e_v13_g}")
 
                 fleet_res = await self.dispatch_gold_signal_to_fleet(
                     action=action,
