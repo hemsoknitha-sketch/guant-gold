@@ -151,6 +151,34 @@ V17_KELLY_MIN_TRADES = 20    # DEMO trades needed before Kelly sizing
 V17_LOT_FIXED = 0.01         # fixed lot until Kelly data exists
 V17_LOT_MAX = 0.10           # lot cap for equity < $50
 
+# V18: DIAGNOSTIC observability for the V17 silence (Dec 4-7 2026:
+# `journalctl --since "2026-12-04 15:46" | grep -c "V17"` = 1 over
+# ~3 days live, and that one line (Dec 4 16:03:23) was a V16 line
+# merely MENTIONING "V17" in a list of bypassed gates - zero
+# [V17 CLUSTER], zero [V17 PENDING ARMED], zero [V17 PENDING
+# RELEASED], zero [V17 CONFLUENCE], zero ERROR/Traceback.
+# HOOK AUDIT (V18): the V17 block IS reachable - V16 arm lines prove
+# cycles reach the V16 block, and no return sits between the V16
+# block and the V17 block except the news-window return. No
+# reachability bug was found. The silence comes from three silent
+# paths: (1) a failed matrix import is swallowed by a bare
+# `except: pass` in _v17_matrix_module() -> confluence returns
+# (None, []); (2) every V17 exception is logged at logger.debug,
+# which the journal never shows (INFO+ only); (3) every "no" path
+# (invalid matrix / no cluster / score < 35) returns None with zero
+# logging - the code could only ever log on arm/release, so a
+# never-passing gate is indistinguishable from a dead hook.
+# V18 changes NO trading threshold: score >= 35, >= 3 tools, H1
+# agreement, RRR >= 2.0, SL $4-9, TP min 2.0R are EXACTLY as in V17.
+# V18 only makes the V17 cycle VISIBLE: a throttled [V17
+# CONFLUENCE] heartbeat, a [V18 STARTUP] proof line, error-level
+# logging for V17 exceptions, and dedupe of the [V16 BLOCK REMOVED]
+# per-cycle spam. V18_ENABLED = False restores exact V17 behaviour
+# (heartbeat off, old debug-level handling, undeduped V16 logs).
+V18_ENABLED = True
+V18_HEARTBEAT_SECONDS = 60.0    # at most one [V17 CONFLUENCE] line per 60 s
+V18_LOG_DEDUPE_SECONDS = 60.0   # same log key: once, then at most 1 per 60 s
+
 
 def _v17_matrix_module():
     """Lazy import of the cleaned TV matrix (None when unavailable -
@@ -1340,33 +1368,64 @@ class QuantGoldExecutionEngine:
             return (False, "NORMAL", "")
 
     # ===== V17: Confluence Cluster Pendings (TV Matrix, cleaned) =====
-    def _v17_confluence(self, signal_data):
+    def _v17_confluence(self, signal_data, diag=None):
         """Live M15/H1 candles -> cleaned TV matrix result + clusters
         rebuilt WITH session poles as extra candidate levels.
         Returns (conf_dict, clusters) or (None, []) when the matrix is
         unavailable or the data is invalid - V17 then does nothing and
-        V16 behaviour continues (never a fake level, never a crash)."""
+        V16 behaviour continues (never a fake level, never a crash).
+        V18: when `diag` (a dict) is given, the FIRST failure reason is
+        recorded in it so the [V17 CONFLUENCE] heartbeat can show WHY
+        nothing was armed - the V17 silence of Dec 4-7 2026 was
+        exactly this: every failure path returned silently."""
         mod = _v17_matrix_module()
         if not mod:
+            if isinstance(diag, dict):
+                diag["matrix_ok"] = False
+                diag["matrix_reason"] = "matrix_import_failed: core.tv_confluence_matrix unavailable (both 'core.tv_confluence_matrix' and fallback 'tv_confluence_matrix' imports failed)"
+                diag["fail"] = diag["matrix_reason"]
             return (None, [])
+        if isinstance(diag, dict):
+            diag["matrix_ok"] = True
+            diag["matrix_reason"] = ""
         try:
             _df15 = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)("M15")
             _dfh = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)("H1")
-        except Exception:
+        except Exception as _e:
+            if isinstance(diag, dict):
+                diag["fail"] = "mtf_data_exception: %s: %s" % (type(_e).__name__, _e)
             return (None, [])
         try:
             _price = float((signal_data or {}).get("current_price", 0.0) or 0.0)
         except Exception:
             _price = 0.0
         if _df15 is None or len(_df15) < 15 or _price <= 0:
+            if isinstance(diag, dict):
+                diag["fail"] = "insufficient_m15_data: m15_bars=%s price=%.2f (need >=15 bars, price > 0)" % (
+                    ("None" if _df15 is None else len(_df15)), _price)
             return (None, [])
         try:
             conf = mod["matrix"].compute_confluence(_df15, _price, _dfh)
         except Exception as _e:
-            logger.debug(f"V17 confluence note: {_e}")
+            if isinstance(diag, dict):
+                diag["fail"] = "compute_exception: %s: %s" % (type(_e).__name__, _e)
+            else:
+                logger.debug(f"V17 confluence note: {_e}")
             return (None, [])
         if not isinstance(conf, dict) or not conf.get("valid"):
+            if isinstance(diag, dict):
+                _rs = (conf or {}).get("reasons") or []
+                diag["fail"] = "matrix_invalid: %s" % (_rs[0] if _rs else "no reason given")
             return (None, [])
+        if isinstance(diag, dict):
+            diag["valid"] = True
+            try:
+                diag["score"] = float(conf.get("score", 0.0) or 0.0)
+                diag["direction"] = str(conf.get("direction", "NEUTRAL") or "NEUTRAL").upper()
+                diag["h1_direction"] = str(conf.get("h1_direction", "NEUTRAL") or "NEUTRAL").upper()
+                diag["h1_valid"] = bool(conf.get("h1_valid"))
+            except Exception:
+                pass
         # Rebuild clusters WITH poles: session poles + M15 extremes are
         # extra candidate levels (they were not inside the matrix).
         try:
@@ -1387,6 +1446,11 @@ class QuantGoldExecutionEngine:
         except Exception as _e:
             logger.debug(f"V17 cluster rebuild note: {_e}")
             clusters = conf.get("clusters", []) or []
+        if isinstance(diag, dict):
+            try:
+                diag["clusters"] = len(clusters or [])
+            except Exception:
+                diag["clusters"] = 0
         return (conf, clusters)
 
     def _v17_kelly_lot(self, signal_data, sl_dist):
@@ -1743,43 +1807,187 @@ class QuantGoldExecutionEngine:
             return (pending, reason)
         return (None, "V17 pending armed but not confirmed")
 
-    def _v17_cycle(self, signal_data, current_price, spread, confidence):
+    def _v18_log_startup_once(self):
+        """V18: one [V18 STARTUP] proof line per process start. Proves
+        the V17 switch state, whether the matrix import works, and
+        where the V17 hook lives - so a silent V17 can never again be
+        mistaken for 'not deployed'. Never raises."""
+        if getattr(self, "_v18_startup_logged", False):
+            return
+        self._v18_startup_logged = True
+        try:
+            mod = _v17_matrix_module()
+            _import = "OK" if mod else "FAIL: both 'core.tv_confluence_matrix' and fallback 'tv_confluence_matrix' imports returned None"
+        except Exception as _e:
+            _import = "FAIL: %s: %s" % (type(_e).__name__, _e)
+        logger.info("[V18 STARTUP] V17_ENABLED=%s matrix_import=%s hook=execution/execution_engine.py:3125 V18_ENABLED=%s" % (
+            V17_ENABLED, _import, V18_ENABLED))
+
+    def _v18_deduped_log(self, key, msg, level="warning"):
+        """V18: log `msg` once per `key`, then at most once per
+        V18_LOG_DEDUPE_SECONDS while the same key recurs. This kills
+        the [V16 BLOCK REMOVED] per-cycle spam (the same pending was
+        logged ~100x in 11 min) without hiding a genuinely new event:
+        a different trigger price / reason is a different key and
+        logs at once. V18 off -> plain log, exact V17 behaviour."""
+        if not V18_ENABLED:
+            if level == "error":
+                logger.error(msg)
+            elif level == "info":
+                logger.info(msg)
+            else:
+                logger.warning(msg)
+            return
+        now = time.time()
+        seen = getattr(self, "_v18_log_seen", None)
+        if not isinstance(seen, dict):
+            seen = {}
+            self._v18_log_seen = seen
+        try:
+            last = float(seen.get(key, 0.0) or 0.0)
+        except Exception:
+            last = 0.0
+        if (now - last) >= V18_LOG_DEDUPE_SECONDS:
+            seen[key] = now
+            if level == "error":
+                logger.error(msg)
+            elif level == "info":
+                logger.info(msg)
+            else:
+                logger.warning(msg)
+
+    def _v18_heartbeat(self, diag):
+        """V18: throttled [V17 CONFLUENCE] heartbeat - at most one line
+        per V18_HEARTBEAT_SECONDS. Shows score / direction / validity /
+        cluster count / best cluster + its tools / H1 direction and
+        agreement / and the FIRST reason nothing was armed. V18 off ->
+        no heartbeat at all (exact V17 behaviour). Never raises."""
+        if not V18_ENABLED:
+            return
+        try:
+            now = time.time()
+            last = float(getattr(self, "_v18_last_heartbeat_ts", 0.0) or 0.0)
+            if (now - last) < V18_HEARTBEAT_SECONDS:
+                return
+            self._v18_last_heartbeat_ts = now
+            d = diag if isinstance(diag, dict) else {}
+            _score = float(d.get("score", 0.0) or 0.0)
+            _dir = str(d.get("direction", "NEUTRAL") or "NEUTRAL").upper()
+            _valid = bool(d.get("valid"))
+            _ncl = int(d.get("clusters", 0) or 0)
+            _best = float(d.get("best_price", 0.0) or 0.0)
+            _tools = d.get("best_tools") or []
+            _h1 = str(d.get("h1_direction", "NEUTRAL") or "NEUTRAL").upper()
+            _h1a = d.get("h1_agree")
+            _h1s = "agree" if _h1a is True else ("disagree" if _h1a is False else "n/a")
+            _fail = str(d.get("fail", "") or "")
+            _armed = bool(d.get("armed"))
+            _rel = bool(d.get("released"))
+            logger.info("[V17 CONFLUENCE] score=%+.1f dir=%s valid=%s clusters=%d best=$%.2f tools=[%s] h1=%s/%s armed=%s released=%s fail=\"%s\"" % (
+                _score, _dir, _valid, _ncl, _best, ",".join(str(t) for t in _tools),
+                _h1, _h1s, _armed, _rel, _fail))
+        except Exception:
+            pass
+
+    def _v17_cycle(self, signal_data, current_price, spread, confidence, diag=None):
         """One V17 cycle: release armed pendings, then arm fresh cluster
         pendings from the live matrix. Returns a released pending dict
-        or None. Never raises; V17_ENABLED=False returns None at once."""
+        or None. Never raises; V17_ENABLED=False returns None at once.
+        V18: when `diag` (a dict) is given, every exit records the
+        FIRST reason nothing was armed/released, so the [V17
+        CONFLUENCE] heartbeat can show it. Exceptions that used to be
+        swallowed at logger.debug are now also reported once (deduped)
+        as [V18 V17 ERROR] at error level when V18 is on."""
+        if diag is None:
+            diag = {}
+        if not isinstance(diag, dict):
+            diag = {}
+        diag.setdefault("score", 0.0)
+        diag.setdefault("direction", "NEUTRAL")
+        diag.setdefault("valid", False)
+        diag.setdefault("clusters", 0)
+        diag.setdefault("best_price", 0.0)
+        diag.setdefault("best_tools", [])
+        diag.setdefault("h1_direction", "NEUTRAL")
+        diag.setdefault("h1_valid", False)
+        diag.setdefault("h1_agree", None)
+        diag.setdefault("matrix_ok", False)
+        diag.setdefault("matrix_reason", "")
+        diag.setdefault("armed", False)
+        diag.setdefault("released", False)
+        diag.setdefault("fail", "")
+        # First failure wins: the heartbeat shows the FIRST reason
+        # nothing was armed/released in this cycle.
+        def _set_fail(_r):
+            if not diag.get("fail"):
+                diag["fail"] = _r
         if not V17_ENABLED:
+            _set_fail("V17_ENABLED=False")
             return None
         try:
-            conf, clusters = self._v17_confluence(signal_data)
+            conf, clusters = self._v17_confluence(signal_data, diag)
         except Exception as _e:
-            logger.debug(f"V17 cycle note: {_e}")
+            _set_fail("confluence_exception: %s: %s" % (type(_e).__name__, _e))
+            if V18_ENABLED:
+                self._v18_deduped_log("v18-v17-error:confluence",
+                                      "[V18 V17 ERROR] _v17_confluence %s: %s" % (type(_e).__name__, _e),
+                                      level="error")
+            else:
+                logger.debug(f"V17 cycle note: {_e}")
             return None
         released = None
+        _reason = ""
         if getattr(self, "_v17_pending", None):
             try:
                 released, _reason = self._v17_try_release_pending(
                     signal_data, current_price, spread, confidence, conf)
             except Exception as _e:
-                logger.debug(f"V17 release note: {_e}")
+                _set_fail("release_exception: %s: %s" % (type(_e).__name__, _e))
+                if V18_ENABLED:
+                    self._v18_deduped_log("v18-v17-error:release",
+                                          "[V18 V17 ERROR] _v17_try_release_pending %s: %s" % (type(_e).__name__, _e),
+                                          level="error")
+                else:
+                    logger.debug(f"V17 release note: {_e}")
                 released = None
-        if released is not None:
-            return released
-        # Arm fresh pendings from clusters when the matrix leans a way.
+            if released is not None:
+                diag["released"] = True
+                diag["fail"] = ""
+                return released
+            if isinstance(_reason, str) and _reason:
+                diag["release_reason"] = _reason
+                _set_fail("release_blocked: %s" % _reason)
         if not conf or not conf.get("valid") or not clusters:
+            if not conf:
+                _set_fail(diag.get("fail") or "matrix_invalid: no confluence result")
+            elif not conf.get("valid"):
+                _rs = conf.get("reasons") or []
+                _set_fail("matrix_invalid: %s" % (_rs[0] if _rs else "no reason given"))
+            else:
+                _set_fail("no_cluster: 0 clusters (need >=3 independent tools within tolerance)")
             return None
         try:
             score = float(conf.get("score", 0.0) or 0.0)
         except Exception:
+            _set_fail("bad_score_value")
             return None
+        diag["score"] = score
+        try:
+            diag["direction"] = str(conf.get("direction", "NEUTRAL") or "NEUTRAL").upper()
+        except Exception:
+            pass
         if score >= V17_SCORE_MIN:
             direction = "BUY"
         elif score <= -V17_SCORE_MIN:
             direction = "SELL"
         else:
+            _set_fail("score %+.1f < %.0f (need >= +%.0f BUY or <= -%.0f SELL)" % (
+                score, V17_SCORE_MIN, V17_SCORE_MIN, V17_SCORE_MIN))
             return None
         try:
             price = float(current_price or 0.0)
         except Exception:
+            _set_fail("bad_current_price")
             return None
         # Bullish context: cluster below price = BUY LIMIT (retracement),
         # cluster above price = BUY STOP (breakout). Bearish mirrored.
@@ -1801,11 +2009,30 @@ class QuantGoldExecutionEngine:
             elif below:
                 best = min(below, key=lambda c: (abs(float(c.get("price", 0.0)) - price), -c.get("tool_count", 0)))
         if not best:
+            _set_fail("no_cluster_in_direction: %d clusters but none on the %s side of $%.2f" % (
+                len(clusters or []), direction, price))
             return None
         try:
-            self._v17_arm_pending(direction, best, price, signal_data, conf, "cluster-cycle")
+            diag["best_price"] = float(best.get("price", 0.0) or 0.0)
+            diag["best_tools"] = list(best.get("tools", []) or [])
+        except Exception:
+            pass
+        try:
+            armed = self._v17_arm_pending(direction, best, price, signal_data, conf, "cluster-cycle")
         except Exception as _e:
-            logger.debug(f"V17 arm note: {_e}")
+            _set_fail("arm_exception: %s: %s" % (type(_e).__name__, _e))
+            if V18_ENABLED:
+                self._v18_deduped_log("v18-v17-error:arm",
+                                      "[V18 V17 ERROR] _v17_arm_pending %s: %s" % (type(_e).__name__, _e),
+                                      level="error")
+            else:
+                logger.debug(f"V17 arm note: {_e}")
+            return None
+        if armed is not None:
+            diag["armed"] = True
+            diag["fail"] = ""
+        else:
+            _set_fail("arm_failed: no TP level gives >= 2.0R or compute error (see [V17 CLUSTER] log)")
         return None
 
     def _validate_exhaustion_top_bottom(
@@ -2874,15 +3101,59 @@ class QuantGoldExecutionEngine:
             # and (2) arms fresh cluster pendings (>=3 tools agree) from
             # the live M15/H1 matrix. V17_ENABLED=False = exact V16
             # behaviour: this whole block is skipped.
+            # V18: diagnostic wrapper - a [V18 STARTUP] proof line once
+            # per process, a throttled [V17 CONFLUENCE] heartbeat every
+            # cycle outcome (even when nothing was armed - the Dec 4-7
+            # silence was exactly a cycle that logged NOTHING), and
+            # [V18 V17 ERROR] at error level if the cycle itself raises
+            # (V17 used to swallow that at logger.debug, invisible in
+            # the journal). No threshold changed in V18.
             _v17_released = None
+            _v18_diag = {"score": 0.0, "direction": "NEUTRAL", "valid": False,
+                         "clusters": 0, "best_price": 0.0, "best_tools": [],
+                         "h1_direction": "NEUTRAL", "h1_valid": False,
+                         "h1_agree": None, "matrix_ok": False,
+                         "matrix_reason": "", "armed": False,
+                         "released": False, "fail": ""}
+            if V18_ENABLED:
+                try:
+                    self._v18_log_startup_once()
+                except Exception:
+                    pass
             if V17_ENABLED and _v16_released is None:
                 try:
                     _v17_released = self._v17_cycle(
                         signal_data, current_price,
-                        float(signal_data.get("spread", 0.50) or 0.50), confidence)
+                        float(signal_data.get("spread", 0.50) or 0.50), confidence,
+                        _v18_diag)
                 except Exception as _e_v17:
-                    logger.debug(f"V17 cycle note: {_e_v17}")
+                    if V18_ENABLED:
+                        try:
+                            self._v18_deduped_log(
+                                "v18-v17-error:cycle",
+                                "[V18 V17 ERROR] _v17_cycle %s: %s" % (type(_e_v17).__name__, _e_v17),
+                                level="error")
+                        except Exception:
+                            pass
+                        if not _v18_diag.get("fail"):
+                            _v18_diag["fail"] = "cycle_exception: %s: %s" % (type(_e_v17).__name__, _e_v17)
+                    else:
+                        logger.debug(f"V17 cycle note: {_e_v17}")
                     _v17_released = None
+            elif _v16_released is not None:
+                if not _v18_diag.get("fail"):
+                    _v18_diag["fail"] = "V16_pending_occupies_slot: V16 released this cycle, V17 skipped"
+            elif not V17_ENABLED:
+                if not _v18_diag.get("fail"):
+                    _v18_diag["fail"] = "V17_ENABLED=False"
+            if _v17_released is not None:
+                _v18_diag["released"] = True
+                _v18_diag["fail"] = ""
+            if V18_ENABLED:
+                try:
+                    self._v18_heartbeat(_v18_diag)
+                except Exception:
+                    pass
             if _v17_released is not None:
                 action = str(_v17_released.get("direction", action)).upper()
                 confidence = max(confidence, V17_CONF_MIN)
@@ -3298,7 +3569,14 @@ class QuantGoldExecutionEngine:
                             if V16_ENABLED and float(confidence) >= V16_CONF_MIN:
                                 _armed16 = self._v16_arm_pending(action, current_price, signal_data, confidence, "conviction-gate")
                                 if _armed16 is not None:
-                                    logger.warning(f"🛡️ [V16 BLOCK REMOVED] Conviction Gate ({confidence:.1f}% < 78%) bypassed for pending path: {action} armed @ ${_armed16['trigger']:.2f}, release needs structure confirmation + conf >= {V16_CONF_MIN:.0f}%.")
+                                    # V18: deduped - the same pending was logged
+                                    # every cycle (~100x in 11 min). Key = gate
+                                    # + action + trigger, so a NEW pending still
+                                    # logs at once; the same one repeats at
+                                    # most once per 60 s.
+                                    self._v18_deduped_log(
+                                        "v16br:conviction:%s:%.2f" % (action, float(_armed16['trigger'])),
+                                        f"🛡️ [V16 BLOCK REMOVED] Conviction Gate ({confidence:.1f}% < 78%) bypassed for pending path: {action} armed @ ${_armed16['trigger']:.2f}, release needs structure confirmation + conf >= {V16_CONF_MIN:.0f}%.")
                                     return {"status": "V16_PENDING_ARMED", "reason": f"V16 conviction gate bypass: pending armed @ ${_armed16['trigger']:.2f}"}
                             return {"success": False, "reason": f"V16.0 Low Confidence ({confidence:.1f}% < 78%)"}
 
@@ -3321,7 +3599,10 @@ class QuantGoldExecutionEngine:
                                 if V16_ENABLED:
                                     _armed16 = self._v16_arm_pending(action, current_price, signal_data, confidence, "m15-structure")
                                     if _armed16 is not None:
-                                        logger.warning(f"🛡️ [V16 BLOCK REMOVED] M15 Structure lock bypassed for pending path: {action} armed @ ${_armed16['trigger']:.2f}, release needs M5 close + Kalman + conf >= {V16_CONF_MIN:.0f}%.")
+                                        # V18: deduped (see conviction-gate site).
+                                        self._v18_deduped_log(
+                                            "v16br:m15:BUY:%.2f" % float(_armed16['trigger']),
+                                            f"🛡️ [V16 BLOCK REMOVED] M15 Structure lock bypassed for pending path: {action} armed @ ${_armed16['trigger']:.2f}, release needs M5 close + Kalman + conf >= {V16_CONF_MIN:.0f}%.")
                                         return {"status": "V16_PENDING_ARMED", "reason": f"V16 M15 structure bypass: pending armed @ ${_armed16['trigger']:.2f}"}
                                 return {"success": False, "reason": "V16.0 M15 Downtrend Structure Lock"}
 
@@ -3332,7 +3613,10 @@ class QuantGoldExecutionEngine:
                                 if V16_ENABLED:
                                     _armed16 = self._v16_arm_pending(action, current_price, signal_data, confidence, "m15-structure")
                                     if _armed16 is not None:
-                                        logger.warning(f"🛡️ [V16 BLOCK REMOVED] M15 Structure lock bypassed for pending path: {action} armed @ ${_armed16['trigger']:.2f}, release needs M5 close + Kalman + conf >= {V16_CONF_MIN:.0f}%.")
+                                        # V18: deduped (see conviction-gate site).
+                                        self._v18_deduped_log(
+                                            "v16br:m15:SELL:%.2f" % float(_armed16['trigger']),
+                                            f"🛡️ [V16 BLOCK REMOVED] M15 Structure lock bypassed for pending path: {action} armed @ ${_armed16['trigger']:.2f}, release needs M5 close + Kalman + conf >= {V16_CONF_MIN:.0f}%.")
                                         return {"status": "V16_PENDING_ARMED", "reason": f"V16 M15 structure bypass: pending armed @ ${_armed16['trigger']:.2f}"}
                                 return {"success": False, "reason": "V16.0 M15 Bullish Structure Lock"}
                     except Exception as _e16:
