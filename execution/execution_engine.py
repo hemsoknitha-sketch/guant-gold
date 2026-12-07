@@ -214,6 +214,58 @@ V19_COOLDOWN_SECONDS = 60.0  # at most one V19 entry per direction per 60 s
 V19_LOT_FIXED = 0.01         # fixed lot until 20+ DEMO trades (V17 Kelly rule)
 V19_MAX_OPEN_POSITIONS = 5   # engine-level cap (same default as fleet dispatch)
 
+# ============================================================ V20 (Dec 7 2026)
+# "Macro Direction Filter + Loss Halt" - built on V19 after the Dec 7
+# evening audit (funds history = truth): V19 made 5 system trades,
+# net -$6.22, PF 0.045 (wins +$0.21, +$0.08; losses -$2.06, -$2.21,
+# -$2.24), while manual trades net +$1.02. Root cause of the -$2.24
+# loss: V19 opened 5 BUYs in a row (conf 73.7/78.8/73.6/80.9/71.1%)
+# AGAINST the Macro Catalyst SELL bias (-10.5, -9.4, -11.6, STRONG_SELL
+# -14.1 pts) - V19 bypasses macro/H1 agreement by design. And the
+# 2-consecutive-loss STOP rule existed only as policy: after system
+# losses at 22:07 + 22:20 the system kept trading (3 more system
+# trades). V20 fixes both, and NOTHING else.
+#   (a) MACRO DIRECTION FILTER (V19 immediate-entry path ONLY): a V19
+#       entry is blocked when the latest macro catalyst bias opposes
+#       the signal direction AND abs(bias) >= V20_MACRO_MIN_BIAS
+#       (8.0 pts). Blocked entries fall through to the V16/V17 pending
+#       logic (open nothing). No macro reading yet, or a reading older
+#       than V20_MACRO_MAX_AGE_SECONDS (600 s), FAILS OPEN (entry
+#       allowed) - a stale/missing macro must never strand the system.
+#       NOTE the macro is sometimes wrong: on the morning of Dec 7 it
+#       read STRONG_BUY +10.9..+20.3 while price later fell. The filter
+#       trades FEWER, more direction-aligned entries; it is not magic.
+#       With |bias| >= 8.0, all 5 Dec 7 evening BUYs would have been
+#       blocked (macro -10.5/-9.4 at the time), saving ~$5.93 net
+#       (avoid -$6.22 losses, miss +$0.29 wins) - a backward-looking
+#       estimate, not a promise.
+#   (b) CODE-ENFORCED CONSECUTIVE-LOSS HALT (per user): V19-origin
+#       deals are tracked per user from dispatch (order ref) through
+#       broker re-map to broker deal id. At the broker-sync close hook
+#       each V19 deal's close is counted ONCE (deduped per deal id -
+#       the live log re-reports the same closed deal ~every 10 s).
+#       A V19 win (pnl > 0) resets the user's counter to 0; a V19 loss
+#       (pnl <= 0) adds 1. At 2 consecutive V19 losses the user is
+#       halted: dispatch skips ALL new-entry orders for that user
+#       (V19 immediate, V16/V17 pending releases, gated signals,
+#       pyramid add-ons, flip open-legs) until UTC midnight. The halt
+#       NEVER blocks management of already-open positions: reversal
+#       flip closes, rescue cuts, partials, SL/TP updates and the
+#       broker-sync close path run unchanged. Manual/adopted trades
+#       never count toward the counter. V16 pendings are fleet-wide
+#       RAM objects with no per-user owner in V16's design, so the
+#       halt bites at release/dispatch: a halted user receives no
+#       position from any armed pending; other users are unaffected.
+#       NOTE: partial close on Capital.com is UNFIXED in V20 - the
+#       first [V15 PARTIAL FAILED] was observed Dec 7 15:43:22
+#       (50% close refused). That is a V20.1 item, not this release.
+# V20_ENABLED = False restores exact V19 behaviour (no macro filter,
+# no loss halt, no V20 tags).
+V20_ENABLED = True
+V20_MACRO_MIN_BIAS = 8.0        # |macro bias| >= 8.0 pts + opposing -> block
+V20_MACRO_MAX_AGE_SECONDS = 600.0  # macro reading older than 10 min -> fail open
+V20_LOSS_HALT_COUNT = 2         # consecutive V19 losses that halt a user
+
 
 def _v17_matrix_module():
     """Lazy import of the cleaned TV matrix (None when unavailable -
@@ -1966,6 +2018,202 @@ class QuantGoldExecutionEngine:
         except Exception:
             pass
 
+    def _v20_today_utc(self):
+        """UTC date string (YYYY-MM-DD) for the loss-halt day rollover."""
+        try:
+            return time.strftime("%Y-%m-%d", time.gmtime())
+        except Exception:
+            return ""
+
+    def _v20_loss_state_for(self, user_id):
+        """Per-user V20 loss-halt state dict, with UTC-day rollover: a
+        new UTC day clears the counter and the halt. Never raises."""
+        try:
+            store = getattr(self, "_v20_loss_state", None)
+            if not isinstance(store, dict):
+                store = {}
+                self._v20_loss_state = store
+            key = str(user_id)
+            st = store.get(key)
+            if not isinstance(st, dict):
+                st = {"losses": 0, "halted": False, "halt_day": "", "halt_logged": False}
+                store[key] = st
+            today = self._v20_today_utc()
+            if today and st.get("halt_day") and st.get("halt_day") != today:
+                st["losses"] = 0
+                st["halted"] = False
+                st["halt_day"] = today
+                st["halt_logged"] = False
+            elif today and not st.get("halt_day"):
+                st["halt_day"] = today
+            return st
+        except Exception:
+            return {"losses": 0, "halted": False, "halt_day": "", "halt_logged": False}
+
+    def _v20_is_halted(self, user_id):
+        """True when the user is V20-halted (2 consecutive V19 losses,
+        same UTC day). V20 off -> never halted. Never raises."""
+        if not V20_ENABLED:
+            return False
+        try:
+            return bool(self._v20_loss_state_for(user_id).get("halted"))
+        except Exception:
+            return False
+
+    def _v20_user_can_enter(self, user_id):
+        """Gate for NEW entries (dispatch): False while the user is
+        V20-halted. Management of open positions never consults this.
+        Never raises."""
+        if not V20_ENABLED:
+            return True
+        try:
+            return not self._v20_is_halted(user_id)
+        except Exception:
+            return True
+
+    def _v20_note_v19_deal(self, user_id, deal_ref):
+        """Record a deal ref opened by a V19 immediate entry, per user.
+        Called at dispatch on order success (order ref, e.g. 'o_...').
+        The broker-sync re-map migrates it to the broker deal id.
+        V20 off -> no-op. Never raises."""
+        if not V20_ENABLED:
+            return
+        try:
+            ref = str(deal_ref or "")
+            if not ref or ref == "OK":
+                return
+            store = getattr(self, "_v20_v19_deals", None)
+            if not isinstance(store, dict):
+                store = {}
+                self._v20_v19_deals = store
+            key = str(user_id)
+            s = store.get(key)
+            if not isinstance(s, set):
+                s = set()
+                store[key] = s
+            s.add(ref)
+        except Exception:
+            pass
+
+    def _v20_migrate_v19_deal(self, user_id, old_ref, new_deal_id):
+        """Broker-sync re-map: a V19 order ref became a broker deal id.
+        Moves the ref so the close hook can still recognise the deal as
+        V19-origin. V20 off -> no-op. Never raises."""
+        if not V20_ENABLED:
+            return
+        try:
+            store = getattr(self, "_v20_v19_deals", None)
+            if not isinstance(store, dict):
+                return
+            s = store.get(str(user_id))
+            if not isinstance(s, set):
+                return
+            if str(old_ref or "") in s:
+                s.discard(str(old_ref))
+                if str(new_deal_id or ""):
+                    s.add(str(new_deal_id))
+        except Exception:
+            pass
+
+    def _v20_record_close(self, user_id, deal_id, pnl):
+        """Count a closed deal toward the V19 consecutive-loss counter.
+        Call ONCE per close from the broker-sync close hook (deduped
+        per deal id - the live log re-reports the same closed deal
+        ~every 10 s). Only V19-origin deals count; manual/adopted /
+        V16/V17 deals are ignored. Win (pnl > 0) resets the counter
+        to 0 (and lifts a halt); loss (pnl <= 0) adds 1; at 2 the user
+        halts until UTC midnight. V20 off -> no-op. Never raises."""
+        if not V20_ENABLED:
+            return
+        try:
+            did = str(deal_id or "")
+            if not did:
+                return
+            counted = getattr(self, "_v20_counted_deals", None)
+            if not isinstance(counted, set):
+                counted = set()
+                self._v20_counted_deals = counted
+            if did in counted:
+                return
+            store = getattr(self, "_v20_v19_deals", None)
+            v19_set = store.get(str(user_id)) if isinstance(store, dict) else None
+            if not isinstance(v19_set, set) or did not in v19_set:
+                return
+            counted.add(did)
+            v19_set.discard(did)
+            st = self._v20_loss_state_for(user_id)
+            try:
+                p = float(pnl or 0.0)
+            except Exception:
+                p = 0.0
+            if p > 0:
+                if st.get("halted"):
+                    logger.info("[V20 LOSS HALT] user %s: halt lifted after V19 win (+$%.2f); counter reset to 0" % (user_id, p))
+                st["losses"] = 0
+                st["halted"] = False
+                st["halt_logged"] = False
+                return
+            st["losses"] = int(st.get("losses", 0) or 0) + 1
+            if int(st.get("losses", 0)) >= V20_LOSS_HALT_COUNT and not st.get("halted"):
+                st["halted"] = True
+                try:
+                    st["halt_day"] = self._v20_today_utc()
+                except Exception:
+                    pass
+                st["halt_logged"] = True
+                logger.info("[V20 LOSS HALT] user %s: %d consecutive V19 losses \u2014 new entries halted until UTC midnight" % (user_id, int(st["losses"])))
+        except Exception:
+            pass
+
+    def _v20_macro_check(self, direction, confidence, price):
+        """V20 macro direction filter for the V19 immediate-entry path.
+        Returns True when the entry may proceed, False when the macro
+        blocks it. Uses the latest stored macro catalyst reading
+        (score in pts, + = BUY bias, - = SELL bias; stored at the
+        point the [V19.0 MACRO CATALYST] line is computed). Block:
+        bias opposes the signal direction AND abs(score) >=
+        V20_MACRO_MIN_BIAS (8.0). No reading yet, or a reading older
+        than V20_MACRO_MAX_AGE_SECONDS (600 s), FAILS OPEN (allowed)
+        and logs once. V20 off -> allowed (exact V19 behaviour).
+        Never raises."""
+        if not V20_ENABLED:
+            return True
+        try:
+            direction = str(direction or "").upper()
+            if direction not in ("BUY", "SELL"):
+                return True
+            score = getattr(self, "_v20_macro_score", None)
+            ts = getattr(self, "_v20_macro_ts", None)
+            now = time.time()
+            if score is None or ts is None:
+                self._v18_deduped_log("v20-macro:fail-open",
+                                      "[V20 MACRO FAIL-OPEN] %s conf %.1f%% @ $%.2f: no macro reading yet, entry allowed" % (
+                                          direction, float(confidence or 0.0), float(price or 0.0)),
+                                      level="info")
+                return True
+            try:
+                sc = float(score)
+                age = now - float(ts)
+            except Exception:
+                return True
+            if age > V20_MACRO_MAX_AGE_SECONDS:
+                self._v18_deduped_log("v20-macro:fail-open",
+                                      "[V20 MACRO FAIL-OPEN] %s conf %.1f%% @ $%.2f: macro reading %.0fs old (> %.0fs), entry allowed" % (
+                                          direction, float(confidence or 0.0), float(price or 0.0), age, V20_MACRO_MAX_AGE_SECONDS),
+                                      level="info")
+                return True
+            _opposes = (direction == "BUY" and sc < 0) or (direction == "SELL" and sc > 0)
+            if _opposes and abs(sc) >= V20_MACRO_MIN_BIAS:
+                _mb = "SELL" if sc < 0 else "BUY"
+                self._v18_deduped_log("v20-macro-block:%s" % direction,
+                                      "[V20 MACRO BLOCK] %s conf %.1f%% @ $%.2f blocked: macro %s %+.1f pts opposes" % (
+                                          direction, float(confidence or 0.0), float(price or 0.0), _mb, sc),
+                                      level="warning")
+                return False
+            return True
+        except Exception:
+            return True
+
     def _v19_try_immediate_entry(self, direction, signal_data, current_price, confidence):
         """V19: 51% immediate entry. Returns an entry dict, or None when
         the signal must fall through to the V16/V17 pending logic.
@@ -2034,6 +2282,18 @@ class QuantGoldExecutionEngine:
                                   "[V19 HEALTH BLOCK] %s conf %.1f%% @ $%.2f: spread invalid (%s), market data invalid" % (
                                       direction, conf, price, spread),
                                   level="warning")
+            return None
+        # 1b. V20 macro direction filter: block entries that fight a
+        # strong opposing macro catalyst bias (|bias| >= 8.0 pts).
+        # Fail-open when no fresh reading exists; blocked entries fall
+        # through to the V16/V17 pending logic (open nothing). The
+        # call is guarded so a missing/broken check can never kill
+        # the V19 entry path - it fails open to exact V19 behaviour.
+        try:
+            _v20_macro_ok = self._v20_macro_check(direction, conf, price)
+        except Exception:
+            _v20_macro_ok = True
+        if not _v20_macro_ok:
             return None
         # 3. Anti-spam: 60 s cooldown per direction.
         now = time.time()
@@ -2587,6 +2847,13 @@ class QuantGoldExecutionEngine:
                 _cat = get_gold_news_catalyst().get_catalyst_state()
                 _m_sc = float(_cat.get("macro_score", 0.0) or 0.0)
                 _m_bias = str(_cat.get("macro_bias", "NEUTRAL"))
+                if V20_ENABLED:
+                    try:
+                        self._v20_macro_score = float(_m_sc)
+                        self._v20_macro_bias = str(_m_bias)
+                        self._v20_macro_ts = time.time()
+                    except Exception:
+                        pass
                 weighted_score += _m_sc
                 if (time.time() - getattr(self, "_last_v19_news_log", 0.0)) >= 180.0:
                     self._last_v19_news_log = time.time()
@@ -2655,6 +2922,13 @@ class QuantGoldExecutionEngine:
                 _cat_tr = get_gold_news_catalyst().get_catalyst_state()
                 _m_sc_tr = float(_cat_tr.get("macro_score", 0.0) or 0.0)
                 _m_b_tr = str(_cat_tr.get("macro_bias", "NEUTRAL"))
+                if V20_ENABLED:
+                    try:
+                        self._v20_macro_score = float(_m_sc_tr)
+                        self._v20_macro_bias = str(_m_b_tr)
+                        self._v20_macro_ts = time.time()
+                    except Exception:
+                        pass
                 if _m_b_tr in ("BUY", "STRONG_BUY") and curr_p > m15_ema21 and k_vel > 0.002 and rsi_m15 < 74.0:
                     final_action = "BUY"
                     win_prob = max(win_prob, min(88.0, 78.5 + (_m_sc_tr * 0.4)))
@@ -3939,7 +4213,8 @@ class QuantGoldExecutionEngine:
                     setup_type=eff_setup_type,
                     confidence=confidence,
                     is_reversal_flip=is_reversal_flip,
-                    is_pyramid=is_pyramid
+                    is_pyramid=is_pyramid,
+                    is_v19_immediate=(_v19_immediate is not None)
                 )
                 dispatched_count = fleet_res.get("dispatched_count", 0)
 
@@ -4030,7 +4305,8 @@ class QuantGoldExecutionEngine:
         broadcast_telegram: bool = True,
         confidence: float = 75.0,
         is_reversal_flip: bool = False,
-        is_pyramid: bool = False
+        is_pyramid: bool = False,
+        is_v19_immediate: bool = False
     ) -> Dict[str, Any]:
         """
         High-Throughput Concurrent Fan-Out Dispatch (Semaphore 30):
@@ -4335,6 +4611,18 @@ class QuantGoldExecutionEngine:
                         _mult_map = {1: 1.80, 2: 2.60, 3: 3.50, 4: 4.80, 5: 6.00}
                         _tier_tp = round(current_price + _base_sl_d * _mult_map[_tier_num], 2) if action == "BUY" else round(current_price - _base_sl_d * _mult_map[_tier_num], 2)
 
+                    # V20: consecutive-loss halt (per user). Blocks ALL
+                    # new-entry orders for a halted user (V19 immediate,
+                    # V16/V17 pending releases, gated signals, pyramid
+                    # add-ons, flip open-legs) until UTC midnight. The
+                    # reversal-flip CLOSE above already ran, and the
+                    # sync-loop management path never consults this gate.
+                    if not self._v20_user_can_enter(cid):
+                        self._v18_deduped_log("v20-halt-skip:%s" % cid,
+                                              "[V20 LOSS HALT] user %s: new entry skipped - halted until UTC midnight" % cid,
+                                              level="warning")
+                        return {"chat_id": cid, "success": False, "reason": "V20 LOSS HALT: 2 consecutive V19 losses"}
+
                     self._user_stack_cd[cid] = time.time()
                     # [V18.0 SESSION-ADAPTIVE LOT SIZING] 50% size in Asia session, 100% in London/NY
                     try:
@@ -4360,6 +4648,11 @@ class QuantGoldExecutionEngine:
                     )
                     if order_res.get("success"):
                         deal_id = order_res.get("deal_reference") or order_res.get("dealId", "OK")
+                        if is_v19_immediate:
+                            try:
+                                self._v20_note_v19_deal(cid, str(deal_id))
+                            except Exception:
+                                pass
                         self._active_gold_deal_id = str(deal_id)
                         self._active_gold_direction = action
                         self._active_gold_entry_price = current_price
@@ -4757,6 +5050,10 @@ class QuantGoldExecutionEngine:
                                     if db.update_capital_auto_trade_deal_id(str(deal_id), str(bp_deal)):
                                         deal_id = bp_deal
                                         matched_bp = True
+                                        try:
+                                            self._v20_migrate_v19_deal(cid, deal_key, bp_deal)
+                                        except Exception:
+                                            pass
                                         logger.info(f"🏛️ [BROKER SYNC] Re-mapped order ref {deal_key} -> broker deal #{bp_deal} for user {cid}")
                                         break
                         if matched_bp:
@@ -4782,6 +5079,10 @@ class QuantGoldExecutionEngine:
                                 self._clear_active_trade(deal_id, cooldown=0.0, direction=dir_side)
                                 continue
                             logger.info(f"🏛️ [BROKER SYNC] Gold trade {deal_id} confirmed closed on Capital.com broker for user {cid}.")
+                            try:
+                                self._v20_record_close(cid, deal_id, upl)
+                            except Exception:
+                                pass
                             if float(upl or 0.0) > 0:
                                 logger.info(f"⚡🎯 [INSTANT PROFIT RE-ENTRY READY] Trade #{deal_id} banked +${float(upl):.2f}. Hunting next continuation wave!")
                             if hasattr(db, "update_capital_auto_trade_close"):
