@@ -179,6 +179,41 @@ V18_ENABLED = True
 V18_HEARTBEAT_SECONDS = 60.0    # at most one [V17 CONFLUENCE] line per 60 s
 V18_LOG_DEDUPE_SECONDS = 60.0   # same log key: once, then at most 1 per 60 s
 
+# V19: "51% IMMEDIATE ENTRY" (Dec 7 2026, Sinath's order in Khmer:
+# "if the system calculates clearly, with no technical problems, and
+# gets a Buy/Sell signal with score over 51%, open a position to grab
+# profit IMMEDIATELY, rather than standing watching the profit
+# opportunity get blocked and the profit runs away").
+# Live evidence (Dec 7 08:20-08:33 VPS, PID 2163204): SELL signals at
+# 74.9-83.6% were ALL blocked by the Conviction Gate (<78%) or M15
+# Structure (Bullish Shift), while the V17 confluence score sat stuck
+# at -5.0 / +20.0 (never near 35) and V16 pendings armed ~$29 below
+# price and expired unreleased. So "51%" is the SIGNAL CONFIDENCE
+# percentage shown in the logs (e.g. 77.2%) - NOT the V17 confluence
+# score (which sits at -5/+20; a >51 confluence score would be
+# STRICTER than 35, the opposite of his intent). The confidence gate
+# is STRICTLY greater: conf > 51.0 opens, conf == 51.0 does not.
+# NOTE - name collision: the live code already has a "V19.0" (gold news
+# catalyst / macro catalyst engine, V19.0 MACRO CATALYST). That is an
+# OLDER, unrelated feature that predates this release numbering; this
+# V19 is the "51% immediate entry" release. Tags use "[V19 IMMEDIATE
+# ENTRY]" / "[V19 BLOCK REMOVED]" / "[V19 HEALTH BLOCK]" /
+# "[V19 COOLDOWN]" to stay distinct from "[V19.0 ...]" catalyst lines.
+# What V19 bypasses (this path ONLY, logged per entry): Conviction
+# Gate 78%, M15 Structure lock, V18 Anti-Top/Bottom, V17 confluence
+# gate (score 35), H1 agreement gate. What it NEVER bypasses: spread
+# (V15 tiers, hard cap $3.00), structural SL $4-9, TP min 2.0R, V15
+# partials, rescue cut, win floor $1, daily loss guard, lot cap 0.10,
+# position caps, or the 60 s per-direction cooldown. The guards are
+# NOT deleted; every bypass is behind V19_ENABLED.
+# V19_ENABLED = False restores exact V18 behaviour (no immediate
+# entry, no V19 tags; the V16/V17 pending paths run as before).
+V19_ENABLED = True
+V19_CONF_MIN = 51.0          # STRICTLY greater: conf > 51.0 opens
+V19_COOLDOWN_SECONDS = 60.0  # at most one V19 entry per direction per 60 s
+V19_LOT_FIXED = 0.01         # fixed lot until 20+ DEMO trades (V17 Kelly rule)
+V19_MAX_OPEN_POSITIONS = 5   # engine-level cap (same default as fleet dispatch)
+
 
 def _v17_matrix_module():
     """Lazy import of the cleaned TV matrix (None when unavailable -
@@ -1883,11 +1918,209 @@ class QuantGoldExecutionEngine:
             _fail = str(d.get("fail", "") or "")
             _armed = bool(d.get("armed"))
             _rel = bool(d.get("released"))
-            logger.info("[V17 CONFLUENCE] score=%+.1f dir=%s valid=%s clusters=%d best=$%.2f tools=[%s] h1=%s/%s armed=%s released=%s fail=\"%s\"" % (
+            # V19: today's immediate-entry count + last entry (from the
+            # instance, not the diag - the heartbeat is the one place
+            # Sinath watches for "did V19 open anything today?").
+            _v19_n = int(getattr(self, "_v19_entries_today", 0) or 0)
+            _le = getattr(self, "_v19_last_entry", None)
+            if isinstance(_le, dict) and str(_le.get("direction", "") or "").upper() in ("BUY", "SELL"):
+                try:
+                    _le_ts = float(_le.get("ts", 0.0) or 0.0)
+                    _le_t = time.strftime("%H:%M:%S", time.gmtime(_le_ts)) if _le_ts > 0 else "?"
+                except Exception:
+                    _le_t = "?"
+                _le_s = "%s@$%.2f %s" % (str(_le["direction"]).upper(),
+                                         float(_le.get("price", 0.0) or 0.0), _le_t)
+            else:
+                _le_s = "none"
+            logger.info("[V17 CONFLUENCE] score=%+.1f dir=%s valid=%s clusters=%d best=$%.2f tools=[%s] h1=%s/%s armed=%s released=%s fail=\"%s\" v19_today=%d last_v19=%s" % (
                 _score, _dir, _valid, _ncl, _best, ",".join(str(t) for t in _tools),
-                _h1, _h1s, _armed, _rel, _fail))
+                _h1, _h1s, _armed, _rel, _fail, _v19_n, _le_s))
         except Exception:
             pass
+
+    def _v19_record_entry(self, direction, price, now):
+        """V19: book-keeping for one immediate entry - per-direction
+        cooldown timestamps, today's entry count (rolls over at
+        midnight), and the last entry for the heartbeat. Never raises."""
+        try:
+            direction = str(direction or "").upper()
+            now = float(now or time.time())
+            _day = time.strftime("%Y-%m-%d", time.gmtime(now))
+            if getattr(self, "_v19_entries_day", None) != _day:
+                self._v19_entries_day = _day
+                self._v19_entries_today = 0
+            self._v19_entries_today = int(getattr(self, "_v19_entries_today", 0) or 0) + 1
+            _ts = getattr(self, "_v19_last_entry_ts", None)
+            if not isinstance(_ts, dict):
+                _ts = {}
+                self._v19_last_entry_ts = _ts
+            _ts[direction] = now
+            _pr = getattr(self, "_v19_last_entry_price", None)
+            if not isinstance(_pr, dict):
+                _pr = {}
+                self._v19_last_entry_price = _pr
+            _pr[direction] = float(price or 0.0)
+            self._v19_last_entry = {"direction": direction,
+                                    "price": float(price or 0.0), "ts": now}
+        except Exception:
+            pass
+
+    def _v19_try_immediate_entry(self, direction, signal_data, current_price, confidence):
+        """V19: 51% immediate entry. Returns an entry dict, or None when
+        the signal must fall through to the V16/V17 pending logic.
+
+        Order of checks (the ONLY blocks on this path are technical
+        health + anti-spam + caps - the lagging gates are bypassed):
+          1. conf STRICTLY > 51.0 (signal confidence %, NOT the V17
+             confluence score). <= 51 -> None, silently (the pending
+             path may still arm from this signal).
+          2. Health ("no technical problems"): price sane, spread
+             finite and within the V15 tiers (hard cap $3.00). A tier
+             failure logs [V19 HEALTH BLOCK] and returns None - the
+             signal is NOT discarded, it falls through to pendings.
+             NOTE: the V15 tiers still apply, so at spread $0.85-1.80
+             a 51-79% signal needs conf >= 80% + target >= 2x spread
+             + $1 (T2), and at $1.80-3.00 it needs conf >= 90% + macro
+             + target >= $7 (T3). Only spread <= $0.85 opens on 51%
+             alone. That is the spec as ordered; loosening the tiers
+             is a separate decision, not part of V19.
+          3. Anti-spam: 60 s cooldown per direction (also covers the
+             same-direction + same-price duplicate: any same-direction
+             entry inside 60 s is blocked). Logs [V19 COOLDOWN].
+          4. Caps: engine-level open gold trades >= 5 -> [V19 COOLDOWN]
+             (per-user caps + the V15 pyramid max-3 are still enforced
+             downstream in dispatch, as for V16 releases).
+          5. SL/TP: structural SL via _v16_sl_distance, clamped $4-9
+             (never $10.50-22, never $25). TP = next structure level
+             via _v16_tp_price, minimum 2.0R - when no level gives
+             >= 2.0R the fallback is entry +/- 2.0 x SL distance, so
+             a V19 entry NEVER blocks on TP.
+        On success it records the entry (cooldown + today's count),
+        logs [V19 BLOCK REMOVED] (all bypassed gates, once per entry)
+        and [V19 IMMEDIATE ENTRY], and returns
+        {"direction","entry","sl","tp","tp2","tp3","lot","confidence"}.
+        Never raises; V19_ENABLED=False returns None at once."""
+        if not V19_ENABLED:
+            return None
+        direction = str(direction or "").upper()
+        if direction not in ("BUY", "SELL"):
+            return None
+        try:
+            conf = float(confidence or 0.0)
+        except Exception:
+            conf = 0.0
+        # 1. Signal confidence STRICTLY > 51%.
+        if conf <= V19_CONF_MIN:
+            return None
+        try:
+            price = float(current_price or 0.0)
+        except Exception:
+            price = 0.0
+        sd = signal_data if isinstance(signal_data, dict) else {}
+        try:
+            spread = float(sd.get("spread", 0.50) or 0.50)
+        except Exception:
+            spread = 0.50
+        # 2. Health: price sane, spread finite.
+        if price <= 3500.0 or price >= 5000.0:
+            self._v18_deduped_log("v19-health:price",
+                                  "[V19 HEALTH BLOCK] %s conf %.1f%% @ $%.2f: price $%.2f out of sane range ($3500-$5000), market data invalid" % (
+                                      direction, conf, price, price),
+                                  level="warning")
+            return None
+        if spread < 0.0 or spread != spread or spread == float("inf"):
+            self._v18_deduped_log("v19-health:spread-nan",
+                                  "[V19 HEALTH BLOCK] %s conf %.1f%% @ $%.2f: spread invalid (%s), market data invalid" % (
+                                      direction, conf, price, spread),
+                                  level="warning")
+            return None
+        # 3. Anti-spam: 60 s cooldown per direction.
+        now = time.time()
+        try:
+            _last_ts = getattr(self, "_v19_last_entry_ts", None) or {}
+            _last = float(_last_ts.get(direction, 0.0) or 0.0)
+        except Exception:
+            _last = 0.0
+        if (now - _last) < V19_COOLDOWN_SECONDS:
+            try:
+                _last_pr = float((getattr(self, "_v19_last_entry_price", None) or {}).get(direction, 0.0) or 0.0)
+            except Exception:
+                _last_pr = 0.0
+            self._v18_deduped_log("v19-cooldown:%s" % direction,
+                                  "[V19 COOLDOWN] %s immediate entry blocked: last %s entry $%.2f was %.0fs ago (< %.0fs cooldown)" % (
+                                      direction, direction, _last_pr, now - _last, V19_COOLDOWN_SECONDS),
+                                  level="warning")
+            return None
+        # 4. Caps: engine-level open gold trades.
+        try:
+            _open = self.get_active_gold_trades_list() or []
+        except Exception:
+            _open = []
+        try:
+            _n_open = len(_open)
+        except Exception:
+            _n_open = 0
+        if _n_open >= V19_MAX_OPEN_POSITIONS:
+            self._v18_deduped_log("v19-cooldown:maxpos",
+                                  "[V19 COOLDOWN] %s immediate entry blocked: %d open gold positions >= cap %d" % (
+                                      direction, _n_open, V19_MAX_OPEN_POSITIONS),
+                                  level="warning")
+            return None
+        # 5. SL/TP: structural SL $4-9, TP next structure level min 2.0R.
+        try:
+            lv = self._v16_structural_levels(sd)
+        except Exception:
+            lv = {"m15_hi6": 0.0, "m15_lo6": 0.0, "fib_res": 0.0, "fib_sup": 0.0,
+                  "ols_upper": 0.0, "ols_lower": 0.0, "pole_hi": 0.0, "pole_lo": 0.0,
+                  "atr_m15": 6.50, "atr_h1": 14.00}
+        sl_dist = _v16_sl_distance(lv.get("atr_m15", 6.50), lv.get("atr_h1", 14.00))
+        if direction == "BUY":
+            sl = round(price - sl_dist, 2)
+            _above = sorted([v for v in (lv.get("m15_hi6", 0.0), lv.get("fib_res", 0.0),
+                                         lv.get("ols_upper", 0.0), lv.get("pole_hi", 0.0))
+                             if v and v > price])
+            _next = _above[0] if _above else 0.0
+        else:
+            sl = round(price + sl_dist, 2)
+            _below = sorted([v for v in (lv.get("m15_lo6", 0.0), lv.get("fib_sup", 0.0),
+                                         lv.get("ols_lower", 0.0), lv.get("pole_lo", 0.0))
+                             if v and v < price], reverse=True)
+            _next = _below[0] if _below else 0.0
+        tp = _v16_tp_price(direction, price, sl_dist, _next)
+        tp_dist = round(abs(tp - price), 2)
+        # 2b. Health: V15 spread tiers (hard cap $3.00). Needs the TP
+        # distance, so it runs after SL/TP are computed.
+        try:
+            _ws = float(sd.get("mtf_summary", {}).get("weighted_score", 0.0) or 0.0)
+        except Exception:
+            _ws = 0.0
+        _macro_aligned = (_ws >= 0) if direction == "BUY" else (_ws <= 0)
+        sp_ok, sp_tier, sp_reason = self._v15_spread_tier(spread, conf, _macro_aligned, tp_dist)
+        if not sp_ok:
+            self._v18_deduped_log("v19-health:spread",
+                                  "[V19 HEALTH BLOCK] %s conf %.1f%% @ $%.2f: %s (falls through to V16/V17 pendings)" % (
+                                      direction, conf, price, sp_reason),
+                                  level="warning")
+            return None
+        # Lot: V17 Kelly rule - fixed 0.01 until 20+ DEMO trades.
+        try:
+            lot = float(self._v17_kelly_lot(sd, sl_dist) or V19_LOT_FIXED)
+        except Exception:
+            lot = V19_LOT_FIXED
+        if not lot or lot <= 0:
+            lot = V19_LOT_FIXED
+        self._v19_record_entry(direction, price, now)
+        logger.info("[V19 BLOCK REMOVED] Conviction Gate 78%% + M15 Structure + V18 Anti-Top/Bottom + V17 confluence (score 35) + H1 agreement bypassed for immediate entry: %s conf %.1f%% @ $%.2f" % (
+            direction, conf, price))
+        _rr = round(tp_dist / sl_dist, 2) if sl_dist > 0 else 0.0
+        _sign = 1 if direction == "BUY" else -1
+        logger.info("[V19 IMMEDIATE ENTRY] %s @ $%.2f conf %.1f%% SL $%.2f (dist $%.2f) TP $%.2f (%.1fR) lot %.2f spread $%.2f [%s]" % (
+            direction, price, conf, sl, sl_dist, tp, _rr, lot, spread, sp_tier))
+        return {"direction": direction, "entry": round(price, 2), "sl": sl,
+                "tp": tp, "tp2": round(tp + 0.5 * tp_dist * _sign, 2),
+                "tp3": round(tp + 1.0 * tp_dist * _sign, 2),
+                "lot": lot, "confidence": conf}
 
     def _v17_cycle(self, signal_data, current_price, spread, confidence, diag=None):
         """One V17 cycle: release armed pendings, then arm fresh cluster
@@ -3052,6 +3285,36 @@ class QuantGoldExecutionEngine:
                 elif action == _v15_news_dir:
                     _v15_post_news = True
 
+            # V19: 51% IMMEDIATE ENTRY (Dec 7 2026, Sinath's order). Runs
+            # FIRST, before the V16/V17 pending paths: a Buy/Sell signal
+            # with confidence STRICTLY > 51% and clean technical health
+            # opens a MARKET position at once - no pending wait, no
+            # structure-confirmation wait. If the helper returns None
+            # (conf <= 51%, health block, cooldown, caps) the cycle
+            # falls through to the V16/V17 pending logic EXACTLY as in
+            # V18. If V19 opens, the pending logic is skipped for this
+            # cycle only (never two trades in one cycle), and the gate
+            # block below is skipped the same way a V16 release is.
+            _v19_immediate = None
+            if V19_ENABLED and action in ("BUY", "SELL"):
+                try:
+                    _v19_immediate = self._v19_try_immediate_entry(
+                        action, signal_data, current_price, confidence)
+                except Exception as _e_v19:
+                    logger.debug(f"V19 immediate note: {_e_v19}")
+                    _v19_immediate = None
+            if _v19_immediate is not None:
+                action = str(_v19_immediate["direction"]).upper()
+                signal_data["sl"] = float(_v19_immediate["sl"])
+                _tp_v19 = float(_v19_immediate["tp"])
+                signal_data["tp1"] = _tp_v19
+                signal_data["tp2"] = float(_v19_immediate["tp2"])
+                signal_data["tp3"] = float(_v19_immediate["tp3"])
+                signal_data["v19_lot"] = float(_v19_immediate["lot"])
+                signal_data["v17_lot"] = float(_v19_immediate["lot"])
+                sl_val = float(_v19_immediate["sl"])
+                sl_dist = abs(current_price - sl_val)
+
             # V16: Super Smart Pending Orders in RAM.
             # (1) Try to RELEASE an armed pending first: release is gated
             # only by spread + structure confirmation + hard safeties, and
@@ -3062,7 +3325,7 @@ class QuantGoldExecutionEngine:
             # entries, it only defers them to a confirmed release.
             _v16_released = None
             _v16_released_reason = ""
-            if V16_ENABLED:
+            if V16_ENABLED and _v19_immediate is None:
                 try:
                     _v16_released, _v16_released_reason = self._v16_try_release_pending(signal_data, current_price, float(signal_data.get("spread", 0.50) or 0.50), confidence)
                 except Exception as _e_v16r:
@@ -3082,7 +3345,7 @@ class QuantGoldExecutionEngine:
                 sl_val = _sl_v16
                 sl_dist = abs(current_price - sl_val)
                 logger.info("🛡️ [V16 BLOCK REMOVED] Pending release bypasses V16 M15 Structure + Conviction Gate + V18/V17/V13 entry gates (spread + structure re-verified at release).")
-            elif V16_ENABLED and action in ("BUY", "SELL"):
+            elif V16_ENABLED and _v19_immediate is None and action in ("BUY", "SELL"):
                 try:
                     _v16_news, _v16_phase, _v16_ev = self._v16_news_arm_window()
                 except Exception:
@@ -3120,7 +3383,7 @@ class QuantGoldExecutionEngine:
                     self._v18_log_startup_once()
                 except Exception:
                     pass
-            if V17_ENABLED and _v16_released is None:
+            if V17_ENABLED and _v16_released is None and _v19_immediate is None:
                 try:
                     _v17_released = self._v17_cycle(
                         signal_data, current_price,
@@ -3140,6 +3403,9 @@ class QuantGoldExecutionEngine:
                     else:
                         logger.debug(f"V17 cycle note: {_e_v17}")
                     _v17_released = None
+            elif _v19_immediate is not None:
+                if not _v18_diag.get("fail"):
+                    _v18_diag["fail"] = "V19_immediate_occupies_slot: V19 opened this cycle, V17 skipped"
             elif _v16_released is not None:
                 if not _v18_diag.get("fail"):
                     _v18_diag["fail"] = "V16_pending_occupies_slot: V16 released this cycle, V17 skipped"
@@ -3465,7 +3731,7 @@ class QuantGoldExecutionEngine:
                 if _v15_post_news:
                     _v19_cat_surge = True
 
-                if _v16_released is None:
+                if _v16_released is None and _v19_immediate is None:
                     # [V18.0 INSTITUTIONAL QUANT 4-PILLAR ENGINE: SPREAD SHIELD + ANTI-TOP/BOTTOM + H1 ZONE + AUTO-PRUNE]
                     _v18_pruned = []
                     try:
