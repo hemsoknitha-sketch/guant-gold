@@ -189,11 +189,15 @@ check("51% is signal confidence, not confluence score (comment)",
 check("V19 helper signature", "def _v19_try_immediate_entry(self, direction, signal_data, current_price, confidence)" in ee_src)
 check("cycle calls V19 before V16",
       ee_src.index("self._v19_try_immediate_entry(") < ee_src.index("# V16: Super Smart Pending Orders"))
-check("V16 release skipped when V19 opened", "if V16_ENABLED and _v19_immediate is None:" in ee_src)
-check("V16 news arm skipped when V19 opened", "elif V16_ENABLED and _v19_immediate is None and action in" in ee_src)
-check("V17 cycle skipped when V19 opened", "if V17_ENABLED and _v16_released is None and _v19_immediate is None:" in ee_src)
+# V21: the guards gained a `_v21_released is None` conjunct (a V21
+# release occupies the slot exactly like a V19 entry). The V19
+# condition itself is unchanged: when V19 opened, V16/V17/gate are
+# still skipped (the added conjunct cannot re-enable them).
+check("V16 release skipped when V19 opened", "if V16_ENABLED and _v19_immediate is None and _v21_released is None:" in ee_src)
+check("V16 news arm skipped when V19 opened", "elif V16_ENABLED and _v19_immediate is None and _v21_released is None and action in" in ee_src)
+check("V17 cycle skipped when V19 opened", "if V17_ENABLED and _v16_released is None and _v19_immediate is None and _v21_released is None:" in ee_src)
 check("V19 occupies slot in heartbeat diag", "V19_immediate_occupies_slot" in ee_src)
-check("gate block skipped when V19 opened", "if _v16_released is None and _v19_immediate is None:" in ee_src)
+check("gate block skipped when V19 opened", "if _v16_released is None and _v19_immediate is None and _v21_released is None:" in ee_src)
 check("heartbeat shows v19_today + last_v19", "v19_today=%d" in ee_src and "last_v19=%s" in ee_src)
 check("V19_ENABLED=False guard in helper", "if not V19_ENABLED:\n            return None" in ee_src)
 check("strictly-greater conf check", "if conf <= V19_CONF_MIN:" in ee_src)

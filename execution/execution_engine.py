@@ -42,6 +42,38 @@ except (ImportError, ValueError):
     from mathematical_engine import get_gold_math_core
     from ai_models import get_gold_ai_swarm
 
+# V21 structure module (execution/v21_structure.py, pure stdlib).
+# Separate try/except so a V21 import failure can never disturb the
+# V19/V20 imports above: when it fails, _V21 is None and V21 mode
+# is inert (the engine logs once and runs exact V20.2 behaviour).
+try:
+    from .v21_structure import (
+        V21_TFS, V21_NATIVE_RES, V21_DERIVED, V21_FETCH_BARS,
+        V21_MIN_BARS, V21_STRONG_BODY_ATR, V21_MACRO_MIN_BIAS,
+        V21_MACRO_MAX_AGE_SECONDS, V21_REFRESH_SECONDS,
+        V21_RELEASE_COOLDOWN_SECONDS,
+        candle_force, atr_wilder, closed_candles, resample_candles,
+        structure_state, find_fvg, find_order_blocks,
+        mtf_alignment, arm_candidates,
+        arm_block_reasons, v21_spread_ok, v21_macro_ok,
+        confirm_release, V21PendingBook, deception_scan)
+    _V21 = True
+except (ImportError, ValueError):
+    try:
+        from v21_structure import (
+            V21_TFS, V21_NATIVE_RES, V21_DERIVED, V21_FETCH_BARS,
+            V21_MIN_BARS, V21_STRONG_BODY_ATR, V21_MACRO_MIN_BIAS,
+            V21_MACRO_MAX_AGE_SECONDS, V21_REFRESH_SECONDS,
+            V21_RELEASE_COOLDOWN_SECONDS,
+            candle_force, atr_wilder, closed_candles, resample_candles,
+            structure_state, find_fvg, find_order_blocks,
+            mtf_alignment, arm_candidates,
+            arm_block_reasons, v21_spread_ok, v21_macro_ok,
+            confirm_release, V21PendingBook, deception_scan)
+        _V21 = True
+    except (ImportError, ValueError):
+        _V21 = None
+
 logger = logging.getLogger("QUANT_GOLD_EXECUTION")
 
 
@@ -298,6 +330,66 @@ V20_LOSS_HALT_COUNT = 2         # consecutive V19 losses that halt a user
 #       are unrelated cross-asset macro trend names - left alone.
 # To roll back to exact V20: git checkout e036baa -- execution/execution_engine.py
 # (or restore from backup-v20.2-* created by Deploy-QuantGoldV20.2.ps1).
+
+# ============================================================ V21 (Dec 8 2026)
+# "Smart Trading" — MTF market-structure engine. Entries come ONLY
+# from clear market structure computed in RAM (execution/
+# v21_structure.py, pure stdlib). NO signal, NO confidence score,
+# NO confidence threshold in V21 mode.
+#   LAYER 1 — MTF data: native Capital.com resolutions MINUTE,
+#       MINUTE_5, MINUTE_15, MINUTE_30, HOUR, HOUR_4, DAY are fetched
+#       directly; M2/M3/M4/M10/M20/M45 from MINUTE, H2/H3/H6/H8 from
+#       HOUR, W1/MN from DAY by OHLC resampling. A TF with no REAL
+#       candle data is SKIPPED with a [V21 TF SKIP] log line — never
+#       fabricated. (The legacy 19-TF engine falls back to RANDOM
+#       synthetic candles when the broker is unreachable; V21 refuses
+#       that path entirely. Capital.com has no WEEK/MONTH resolution
+#       and no order book / real volume / delta, so "force" is a
+#       price-derived proxy — candle points / ATR — not a measurement
+#       of real institutional orders.)
+#   LAYER 2 — Structure math per TF: candle force (range/body/wicks/
+#       close position, ATR-normalized), fractal swings (2 bars each
+#       side), HH/HL/LH/LL regime, BOS / CHoCH, S/R zones (tolerance
+#       max($1.00, 0.25x ATR_M15)), FVG, order blocks (displacement
+#       >= 2.0 ATR), liquidity pools (equal highs/lows).
+#   LAYER 3 — Boolean entry rules (no score): a pending arms IFF
+#       (M15 bullish HH/HL, OR range-edge long at the range low)
+#       AND (M5 BOS bullish, or M5 CHoCH bullish, at the level) AND
+#       (breaking candle body >= 0.6 ATR) AND (level not invalidated
+#       by a grab / fake BOS). SELL is the exact mirror. Max 4
+#       pendings (2 per direction), nearest levels first. TTL: micro
+#       levels 15 min, intermediate 60 min, macro 4 h. Release needs
+#       price touch AND a CLOSED M1 candle beyond the level AND a
+#       strong candle AND fewer than 2 level crosses in 10 M1 bars.
+#       Every arm / release / expire / block logs its reason (the
+#       V16 silent-non-release failure mode must not repeat).
+#   LAYER 4 — Deception: a liquidity grab (wick beyond a swing
+#       extreme, close back inside) or a fake BOS (weak close < 0.3
+#       ATR, or price back inside within 2 candles) INVALIDATES the
+#       level — the break is never chased.
+#   MODE: V21_ENABLED=True (this build) turns OFF the V19 immediate-
+#       entry signal path, the V15 post-news signal entry, and the
+#       V16/V17 signal-driven pending paths; entries come ONLY from
+#       V21 structure pendings. The VIP GOLD SHIELD *signal* gate
+#       (clarity < 65%) is bypassed for V21 entries — V21 has no
+#       signal for it to judge; the SHIELD *order* gate (spread /
+#       rollover / black-swan, at execution time) is KEPT.
+#       KEPT unchanged: V20 macro filter (8.0 pts / 600 s), V20
+#       per-user loss halt (V21 deals are tracked exactly like V19
+#       deals, via is_v21_structure), V15 spread tiers (economics
+#       kept; the tier's confidence thresholds cannot apply — V21
+#       has no confidence — so T2 needs target >= 2x spread + $1
+#       and T3 needs macro aligned + target >= $7), 60 s cooldown,
+#       V20.2 V13 repair, structural SL $4-9 / TP min 2.0R, system
+#       size UNTOUCHED. Dispatch receives the codebase's structure-
+#       release neutral floor of 75.0 as its confidence parameter
+#       (the same floor V16/V17 releases already use) — it is NOT
+#       a signal score and is never logged as one.
+#       NO win rate and NO profit are promised by V21 — they are
+#       MEASURED on the first 20-30 live V21 trades.
+# V21_ENABLED = False restores exact V20.2 behaviour.
+V21_ENABLED = True
+V21_CONF_NEUTRAL = 75.0   # dispatch neutral floor for structure releases (== V16/V17 release floor)
 
 
 def _v17_matrix_module():
@@ -650,6 +742,21 @@ class QuantGoldExecutionEngine:
         # -4.03 pts instead of full SL.)
         self._v202_cut_tracker: Dict[str, int] = {}
         self._v202_cut_lockout: Dict[str, float] = {}
+        # V21: Smart Trading structure state (RAM only; a restart
+        # rebuilds it from fresh broker candles — nothing here is
+        # persisted, and no structure is ever fabricated).
+        self._v21_book = None           # V21PendingBook (lazy: needs the module)
+        self._v21_states = {}           # tf -> structure_state dict
+        self._v21_candles = {}          # tf -> candle list (last fetch)
+        self._v21_last_refresh_ts = 0.0
+        self._v21_last_release_ts = {}  # direction -> ts (60 s cooldown)
+        self._v21_last_log_ts = {}      # dedupe key -> ts (release waits)
+        self._v21_unavailable_logged = False
+        try:
+            if _V21 is not None:
+                self._v21_book = V21PendingBook(log=self._v21_book_log)
+        except Exception:
+            self._v21_book = None
         self._last_signal_data: Optional[Dict[str, Any]] = None
         self._last_signal_ts: float = 0.0
 
@@ -2255,6 +2362,421 @@ class QuantGoldExecutionEngine:
         except Exception:
             return True
 
+    # ===== V21: Smart Trading structure cycle =====
+    def _v21_book_log(self, level, msg):
+        """Log adapter for V21PendingBook (level 'info' -> info)."""
+        try:
+            if str(level or "").lower() == "info":
+                logger.info(str(msg))
+            else:
+                logger.warning(str(msg))
+        except Exception:
+            pass
+
+    def _v21_deduped(self, key, msg, level="info"):
+        """V21 throttled log (once per 60 s per key) via the V18
+        dedupe helper — release-wait reasons stay visible without
+        spamming the journal every 1 s cycle."""
+        try:
+            self._v18_deduped_log("v21:%s" % str(key), str(msg), level=level)
+        except Exception:
+            try:
+                logger.info(str(msg))
+            except Exception:
+                pass
+
+    def _v21_fetch_candles(self):
+        """Fetch REAL candles per TF (never synthetic, never
+        fabricated). Returns ({tf: [candle dicts]}, {tf: reason})
+        for skipped TFs. Native resolutions come from
+        mtf_engine.fetch_real_gold_candles (30 s RAM cache);
+        derived TFs are resampled from the nearest native base.
+        A TF with fewer than V21_MIN_BARS bars is SKIPPED."""
+        candles = {}
+        skipped = {}
+        if _V21 is None:
+            return candles, {"ALL": "v21_structure module unavailable"}
+        try:
+            fetch = getattr(self.mtf_engine, "fetch_real_gold_candles", None)
+        except Exception:
+            fetch = None
+        if not callable(fetch):
+            return candles, {"ALL": "mtf_engine.fetch_real_gold_candles unavailable"}
+
+        def _to_list(df):
+            out = []
+            try:
+                if df is None:
+                    return out
+                recs = df.to_dict("records")
+            except Exception:
+                return out
+            for r in recs:
+                try:
+                    out.append({
+                        "open": float(r.get("open", 0.0) or 0.0),
+                        "high": float(r.get("high", 0.0) or 0.0),
+                        "low": float(r.get("low", 0.0) or 0.0),
+                        "close": float(r.get("close", 0.0) or 0.0),
+                    })
+                except Exception:
+                    continue
+            return out
+
+        native = {}
+        for tf, res in V21_NATIVE_RES.items():
+            try:
+                df = fetch(resolution=res, max_bars=int(V21_FETCH_BARS.get(res, 100)))
+            except Exception:
+                df = None
+            lst = _to_list(df)
+            if len(lst) >= V21_MIN_BARS:
+                native[tf] = lst
+            else:
+                skipped[tf] = "only %d real bars (need >= %d)" % (len(lst), V21_MIN_BARS)
+        candles.update(native)
+        for tf, (base, chunk) in V21_DERIVED.items():
+            if tf in candles:
+                continue
+            try:
+                src = native.get(base) or candles.get(base)
+                if not src:
+                    skipped[tf] = "base %s unavailable" % base
+                    continue
+                derived = resample_candles(src, int(chunk))
+                if len(derived) >= V21_MIN_BARS:
+                    candles[tf] = derived
+                else:
+                    skipped[tf] = "only %d bars after resampling (need >= %d)" % (
+                        len(derived), V21_MIN_BARS)
+            except Exception as _e:
+                skipped[tf] = "resample failed: %s" % _e
+        return candles, skipped
+
+    def _v21_refresh_structure(self, current_price):
+        """Recompute MTF structure (throttled to V21_REFRESH_SECONDS)
+        and arm fresh structure pendings. Returns True when a refresh
+        ran. Never raises. Arm-time gates applied here (structure
+        rules are checked in the module; spread + macro are checked
+        here so a blocked level is never armed): spread via
+        v21_spread_ok, macro via v21_macro_ok on the engine's stored
+        macro reading. The per-user loss halt is NOT checked at arm
+        time (pendings are fleet-wide, like V16) — it bites at
+        release/dispatch, exactly as in V20."""
+        if _V21 is None or getattr(self, "_v21_book", None) is None:
+            return False
+        now = time.time()
+        try:
+            if (now - float(getattr(self, "_v21_last_refresh_ts", 0.0) or 0.0)) < V21_REFRESH_SECONDS:
+                return False
+        except Exception:
+            pass
+        self._v21_last_refresh_ts = now
+        try:
+            candles_by_tf, skipped = self._v21_fetch_candles()
+        except Exception as _e:
+            self._v21_deduped("refresh-fetch", "[V21 REFRESH FAIL] candle fetch raised %s: %s" % (
+                type(_e).__name__, _e), level="warning")
+            return False
+        for tf in sorted(skipped):
+            self._v21_deduped("tf-skip:%s" % tf,
+                              "[V21 TF SKIP] %s skipped: %s (structure read degraded, never fabricated)" % (
+                                  tf, skipped[tf]), level="warning")
+        if not candles_by_tf:
+            self._v21_deduped("refresh-nodata",
+                              "[V21 REFRESH FAIL] no real candle data for any TF — no arms this cycle",
+                              level="warning")
+            return False
+        states = {}
+        for tf in V21_TFS:
+            lst = candles_by_tf.get(tf)
+            if not lst:
+                continue
+            try:
+                st = structure_state(lst)
+                st["order_blocks"] = find_order_blocks(lst, st.get("atr", 0.0))
+                st["fvgs"] = find_fvg(lst)
+                # annotate the M5 break events with "strong" (the
+                # breaking candle's body >= 0.6 ATR) — the arm rule
+                # needs it, and structure_state does not carry it.
+                if tf == "M5":
+                    closed = closed_candles(lst)
+                    a5 = float(st.get("atr", 0.0) or 0.0)
+                    for ev_key in ("last_bos", "last_choch"):
+                        ev = st.get(ev_key) or {}
+                        if isinstance(ev, dict) and ev:
+                            try:
+                                idx = int(ev.get("idx", -1))
+                                if 0 <= idx < len(closed):
+                                    ev["strong"] = candle_force(closed[idx], a5)["body_atr"] >= V21_STRONG_BODY_ATR
+                                else:
+                                    ev["strong"] = False
+                            except Exception:
+                                ev["strong"] = False
+                states[tf] = st
+            except Exception as _e:
+                self._v21_deduped("tf-state:%s" % tf,
+                                  "[V21 TF SKIP] %s state failed: %s: %s" % (
+                                      tf, type(_e).__name__, _e), level="warning")
+        if not states:
+            return False
+        self._v21_states = states
+        self._v21_candles = candles_by_tf
+        # MTF alignment table (information, logged every refresh).
+        try:
+            al = mtf_alignment(states)
+            m15 = states.get("M15") or {}
+            logger.info("[V21 STRUCTURE] M15 %s (range_pct %.2f) M5 %s H1 %s D1 %s W1 %s | aligned=%s | bull=%s bear=%s" % (
+                str(m15.get("regime", "?")), float(m15.get("range_pct", 0.5) or 0.5),
+                str((states.get("M5") or {}).get("regime", "?")),
+                str((states.get("H1") or {}).get("regime", "?")),
+                str((states.get("D1") or {}).get("regime", "?")),
+                str((states.get("W1") or {}).get("regime", "?")),
+                str(al.get("aligned")), ",".join(al.get("bull") or []),
+                ",".join(al.get("bear") or [])))
+        except Exception:
+            pass
+        # Deception scan: grabs + fake BOS invalidate levels; pools
+        # are logged for visibility.
+        try:
+            atr_m15 = float((states.get("M15") or {}).get("atr", 0.0) or 0.0)
+            dec = deception_scan(candles_by_tf, states, atr_m15)
+        except Exception:
+            dec = {"grabs": [], "fake_bos": [], "pools": [], "invalid_levels": []}
+        invalid_levels = list(dec.get("invalid_levels") or [])
+        for g in (dec.get("grabs") or []):
+            self._v21_deduped("grab:%s:%.2f" % (str(g.get("tf", "?")), float(g.get("level", 0.0) or 0.0)),
+                              "[V21 LIQ GRAB] %s %s swept $%.2f (wick beyond, close back inside) — level invalidated, break NOT chased" % (
+                                  str(g.get("tf", "?")), str(g.get("kind", "?")),
+                                  float(g.get("level", 0.0) or 0.0)), level="warning")
+        for f in (dec.get("fake_bos") or []):
+            self._v21_deduped("fakebos:%s:%.2f" % (str(f.get("tf", "?")), float(f.get("level", 0.0) or 0.0)),
+                              "[V21 FAKE BOS] %s %s break @ $%.2f is fake (weak close or back inside) — level invalidated" % (
+                                  str(f.get("tf", "?")), str(f.get("direction", "?")),
+                                  float(f.get("level", 0.0) or 0.0)), level="warning")
+        for p in (dec.get("pools") or [])[:4]:
+            self._v21_deduped("pool:%s:%.2f" % (str(p.get("tf", "?")), float(p.get("price", 0.0) or 0.0)),
+                              "[V21 LIQ POOL] %s %s liquidity $%.2f (x%d equal extremes) — expect a grab before the real move" % (
+                                  str(p.get("tf", "?")), str(p.get("kind", "?")),
+                                  float(p.get("price", 0.0) or 0.0), int(p.get("count", 0) or 0)))
+        # Arm structure candidates (structure rules in the module;
+        # spread + macro gates here).
+        try:
+            cands = arm_candidates(states, current_price, atr_m15,
+                                   invalid_levels=invalid_levels, now=now)
+        except Exception as _e:
+            self._v21_deduped("arm-fail", "[V21 ARM FAIL] arm_candidates raised %s: %s" % (
+                type(_e).__name__, _e), level="warning")
+            return True
+        if not cands:
+            try:
+                why = arm_block_reasons(states, current_price, atr_m15)
+            except Exception:
+                why = ""
+            self._v21_deduped("arm-none", "[V21 NO ARM] no structure pending arms: %s" % why)
+            return True
+        try:
+            atr_h1 = float((states.get("H1") or {}).get("atr", 0.0) or 0.0)
+        except Exception:
+            atr_h1 = 0.0
+        macro_score = getattr(self, "_v20_macro_score", None)
+        macro_ts = getattr(self, "_v20_macro_ts", None)
+        for cand in cands:
+            try:
+                direction = str(cand.get("direction", "")).upper()
+                trigger = float(cand.get("trigger", 0.0) or 0.0)
+                anchor = float(cand.get("anchor", 0.0) or 0.0)
+                nxt = float(cand.get("next_level", 0.0) or 0.0)
+                # SL/TP from the trigger (V16 conventions, single
+                # source of truth: _v16_sl_distance / _v16_tp_price).
+                sl_dist = _v16_sl_distance(atr_m15, atr_h1)
+                if direction == "BUY":
+                    sl = anchor - 0.30 * atr_m15 if anchor else trigger - sl_dist
+                    sl = max(trigger - 9.00, min(trigger - 4.00, sl))
+                else:
+                    sl = anchor + 0.30 * atr_m15 if anchor else trigger + sl_dist
+                    sl = min(trigger + 9.00, max(trigger + 4.00, sl))
+                sl = round(sl, 2)
+                sl_dist = round(abs(trigger - sl), 2)
+                tp = _v16_tp_price(direction, trigger, sl_dist, nxt)
+                tp_dist = round(abs(tp - trigger), 2)
+                cand["sl"] = sl
+                cand["tp"] = tp
+                cand["sl_dist"] = sl_dist
+                cand["tp_dist"] = tp_dist
+                cand["rr"] = round(tp_dist / sl_dist, 2) if sl_dist > 0 else 0.0
+                # Arm-time gates: spread, then macro.
+                _m_aligned = True
+                try:
+                    _m_aligned, _m_reason = v21_macro_ok(direction, macro_score, macro_ts, now=now)
+                except Exception:
+                    _m_aligned, _m_reason = True, "macro check unavailable, fail-open"
+                sp_ok, sp_tier, sp_reason = v21_spread_ok(
+                    float(getattr(self, "_v21_last_spread", 0.50) or 0.50), tp_dist, _m_aligned)
+                if not sp_ok:
+                    self._v21_deduped("arm-spread:%s:%.2f" % (direction, trigger),
+                                      "[V21 ARM BLOCK] %s @ $%.2f refused: %s" % (
+                                          direction, trigger, sp_reason))
+                    continue
+                if not _m_aligned:
+                    self._v21_deduped("arm-macro:%s:%.2f" % (direction, trigger),
+                                      "[V21 ARM BLOCK] %s @ $%.2f refused: %s" % (
+                                          direction, trigger, _m_reason), level="warning")
+                    continue
+                self._v21_book.arm(cand)
+            except Exception as _e:
+                self._v21_deduped("arm-one", "[V21 ARM FAIL] candidate %s raised %s: %s" % (
+                    cand, type(_e).__name__, _e), level="warning")
+        return True
+
+    def _v21_cycle(self, current_price, spread):
+        """One V21 cycle: refresh structure (throttled), expire stale
+        pendings, then try to release ONE armed pending. Returns a
+        release dict (same shape as a V19/V16 release: direction,
+        entry, sl, tp, tp2, tp3, lot) or None. Never raises; every
+        non-release names its reason (throttled to once per 60 s per
+        pending+reason so the journal stays readable)."""
+        if not V21_ENABLED:
+            return None
+        if _V21 is None:
+            if not getattr(self, "_v21_unavailable_logged", False):
+                self._v21_unavailable_logged = True
+                logger.warning("[V21 UNAVAILABLE] v21_structure module could not be imported — V21 mode inert, exact V20.2 behaviour")
+            return None
+        try:
+            self._v21_last_spread = float(spread or 0.50)
+        except Exception:
+            self._v21_last_spread = 0.50
+        try:
+            price = float(current_price or 0.0)
+        except Exception:
+            price = 0.0
+        if price <= 0:
+            return None
+        try:
+            self._v21_refresh_structure(price)
+        except Exception as _e:
+            self._v21_deduped("cycle-refresh", "[V21 ERROR] refresh raised %s: %s" % (
+                type(_e).__name__, _e), level="warning")
+        book = getattr(self, "_v21_book", None)
+        if book is None:
+            return None
+        try:
+            book.expire()
+        except Exception:
+            pass
+        try:
+            pendings = sorted(book.all(), key=lambda p: abs(float(p.get("trigger", 0.0) or 0.0) - price))
+        except Exception:
+            pendings = []
+        if not pendings:
+            return None
+        # Fresh M1 for the release check (broker cache is 30 s; the
+        # forming bar is excluded inside confirm_release).
+        m1 = []
+        atr_m1 = 0.0
+        try:
+            fetch = getattr(self.mtf_engine, "fetch_real_gold_candles", None)
+            if callable(fetch):
+                df1 = fetch(resolution="MINUTE", max_bars=120)
+                if df1 is not None:
+                    for r in df1.to_dict("records"):
+                        try:
+                            m1.append({
+                                "open": float(r.get("open", 0.0) or 0.0),
+                                "high": float(r.get("high", 0.0) or 0.0),
+                                "low": float(r.get("low", 0.0) or 0.0),
+                                "close": float(r.get("close", 0.0) or 0.0),
+                            })
+                        except Exception:
+                            continue
+            if m1:
+                atr_m1 = atr_wilder(m1)
+        except Exception:
+            m1 = []
+        now = time.time()
+        macro_score = getattr(self, "_v20_macro_score", None)
+        macro_ts = getattr(self, "_v20_macro_ts", None)
+        for pending in pendings:
+            try:
+                direction = str(pending.get("direction", "")).upper()
+                trigger = float(pending.get("trigger", 0.0) or 0.0)
+            except Exception:
+                continue
+            if direction not in ("BUY", "SELL"):
+                continue
+            # Release gates, in order: macro, spread, cooldown,
+            # structure confirmation. Each failure logs its reason.
+            try:
+                m_ok, m_reason = v21_macro_ok(direction, macro_score, macro_ts, now=now)
+            except Exception:
+                m_ok, m_reason = True, "macro check unavailable, fail-open"
+            if not m_ok:
+                self._v21_deduped("rel-macro:%s:%.2f" % (direction, trigger),
+                                  "[V21 MACRO BLOCK] %s @ $%.2f not released: %s" % (
+                                      direction, trigger, m_reason), level="warning")
+                continue
+            try:
+                tp = float(pending.get("tp", 0.0) or 0.0)
+                tp_dist = abs(tp - price)
+                sp_ok, sp_tier, sp_reason = v21_spread_ok(float(spread or 0.0), tp_dist, m_ok)
+            except Exception:
+                sp_ok, sp_tier, sp_reason = False, "?", "spread check failed"
+            if not sp_ok:
+                self._v21_deduped("rel-spread:%s:%.2f" % (direction, trigger),
+                                  "[V21 SPREAD BLOCK] %s @ $%.2f not released: %s" % (
+                                      direction, trigger, sp_reason))
+                continue
+            try:
+                last_rel = float((getattr(self, "_v21_last_release_ts", None) or {}).get(direction, 0.0) or 0.0)
+            except Exception:
+                last_rel = 0.0
+            if (now - last_rel) < V21_RELEASE_COOLDOWN_SECONDS:
+                self._v21_deduped("rel-cooldown:%s" % direction,
+                                  "[V21 COOLDOWN] %s release blocked: last %s release %.0fs ago (< %.0fs)" % (
+                                      direction, direction, now - last_rel, V21_RELEASE_COOLDOWN_SECONDS))
+                continue
+            try:
+                ok, reason = confirm_release(pending, m1, price, float(spread or 0.0), atr_m1)
+            except Exception as _e:
+                ok, reason = False, "confirm raised %s: %s" % (type(_e).__name__, _e)
+            if not ok:
+                self._v21_deduped("rel-wait:%s:%.2f" % (direction, trigger),
+                                  "[V21 RELEASE WAIT] %s @ $%.2f: %s" % (direction, trigger, reason))
+                continue
+            # RELEASED: remove from the book, record cooldown, build
+            # the release dict (same shape as V19/V16 releases).
+            try:
+                book.remove(pending)
+            except Exception:
+                pass
+            try:
+                if not isinstance(getattr(self, "_v21_last_release_ts", None), dict):
+                    self._v21_last_release_ts = {}
+                self._v21_last_release_ts[direction] = now
+            except Exception:
+                pass
+            try:
+                sl = float(pending.get("sl", 0.0) or 0.0)
+                tp = float(pending.get("tp", 0.0) or 0.0)
+                tp_dist = abs(tp - price)
+                sl_dist = abs(price - sl)
+                sign = 1 if direction == "BUY" else -1
+            except Exception:
+                continue
+            logger.info("[V21 PENDING RELEASED] %s trigger $%.2f @ $%.2f SL $%.2f TP $%.2f (%.1fR) spread $%.2f [%s] (%s, %s)" % (
+                direction, trigger, price, sl, tp,
+                (tp_dist / sl_dist) if sl_dist > 0 else 0.0,
+                float(spread or 0.0), sp_tier,
+                str(pending.get("level_kind", "?")), str(pending.get("level_tf", "?"))))
+            return {"direction": direction, "entry": round(price, 2), "sl": sl,
+                    "tp": tp, "tp2": round(tp + 0.5 * tp_dist * sign, 2),
+                    "tp3": round(tp + 1.0 * tp_dist * sign, 2),
+                    "lot": V19_LOT_FIXED,
+                    "level_kind": str(pending.get("level_kind", "?")),
+                    "level_tf": str(pending.get("level_tf", "?"))}
+        return None
+
     def _v19_try_immediate_entry(self, direction, signal_data, current_price, confidence):
         """V19: 51% immediate entry. Returns an entry dict, or None when
         the signal must fall through to the V16/V17 pending logic.
@@ -3591,7 +4113,10 @@ class QuantGoldExecutionEngine:
             # so the conviction gate treats it as a catalyst surge.
             _v15_post_news = False
             _v15_news_dir, _v15_news_reason = self._v15_post_news_reaction(signal_data)
-            if _v15_news_dir in ("BUY", "SELL"):
+            # V21: the post-news signal entry is OFF in V21 mode — it
+            # is a signal/confidence entry, and V21 entries come only
+            # from structure pendings.
+            if _v15_news_dir in ("BUY", "SELL") and not V21_ENABLED:
                 if action == "HOLD":
                     action = _v15_news_dir
                     confidence = max(confidence, 82.0)
@@ -3611,13 +4136,55 @@ class QuantGoldExecutionEngine:
             # cycle only (never two trades in one cycle), and the gate
             # block below is skipped the same way a V16 release is.
             _v19_immediate = None
-            if V19_ENABLED and action in ("BUY", "SELL"):
+            # V21: the V19 immediate-entry signal path is OFF in V21
+            # mode (no signal, no confidence gate) — entries come
+            # only from V21 structure pendings below.
+            if V19_ENABLED and not V21_ENABLED and action in ("BUY", "SELL"):
                 try:
                     _v19_immediate = self._v19_try_immediate_entry(
                         action, signal_data, current_price, confidence)
                 except Exception as _e_v19:
                     logger.debug(f"V19 immediate note: {_e_v19}")
                     _v19_immediate = None
+
+            # V21: Smart Trading structure cycle. Runs in the V19
+            # slot (first, before V16/V17): refresh structure, arm
+            # structure pendings, release ONE armed pending. A V21
+            # release occupies the cycle slot exactly like a V19
+            # entry or a V16 release (never two trades in one cycle),
+            # and the gate block below is skipped the same way.
+            # The master signal's action/confidence are IGNORED here
+            # — V21 reads only price, spread and the stored macro.
+            _v21_released = None
+            if V21_ENABLED:
+                try:
+                    _v21_released = self._v21_cycle(
+                        current_price,
+                        float(signal_data.get("spread", 0.50) or 0.50))
+                except Exception as _e_v21:
+                    logger.debug(f"V21 cycle note: {_e_v21}")
+                    _v21_released = None
+            if _v21_released is not None:
+                action = str(_v21_released["direction"]).upper()
+                signal_data["sl"] = float(_v21_released["sl"])
+                _tp_v21 = float(_v21_released["tp"])
+                signal_data["tp1"] = _tp_v21
+                signal_data["tp2"] = float(_v21_released["tp2"])
+                signal_data["tp3"] = float(_v21_released["tp3"])
+                signal_data["v21_lot"] = float(_v21_released["lot"])
+                signal_data["v17_lot"] = float(_v21_released["lot"])
+                signal_data["v21_released"] = True
+                signal_data["v21_level"] = "%s %s" % (
+                    str(_v21_released.get("level_kind", "?")),
+                    str(_v21_released.get("level_tf", "?")))
+                # Dispatch neutral floor (== V16/V17 release floor):
+                # V21 has no signal confidence; 75.0 keeps lot sizing
+                # and pyramid separation on the same neutral branch
+                # as V16/V17 releases. It is NOT a signal score.
+                confidence = V21_CONF_NEUTRAL
+                sl_val = float(_v21_released["sl"])
+                sl_dist = abs(current_price - sl_val)
+                logger.info("🛡️ [V21 BLOCK REMOVED] Structure pending release bypasses V16 M15 Structure + Conviction Gate + V18/V17/V13 entry gates (structure + M1 close re-verified at release; no signal, no confidence).")
             if _v19_immediate is not None:
                 action = str(_v19_immediate["direction"]).upper()
                 signal_data["sl"] = float(_v19_immediate["sl"])
@@ -3640,7 +4207,7 @@ class QuantGoldExecutionEngine:
             # entries, it only defers them to a confirmed release.
             _v16_released = None
             _v16_released_reason = ""
-            if V16_ENABLED and _v19_immediate is None:
+            if V16_ENABLED and _v19_immediate is None and _v21_released is None:
                 try:
                     _v16_released, _v16_released_reason = self._v16_try_release_pending(signal_data, current_price, float(signal_data.get("spread", 0.50) or 0.50), confidence)
                 except Exception as _e_v16r:
@@ -3660,7 +4227,7 @@ class QuantGoldExecutionEngine:
                 sl_val = _sl_v16
                 sl_dist = abs(current_price - sl_val)
                 logger.info("🛡️ [V16 BLOCK REMOVED] Pending release bypasses V16 M15 Structure + Conviction Gate + V18/V17/V13 entry gates (spread + structure re-verified at release).")
-            elif V16_ENABLED and _v19_immediate is None and action in ("BUY", "SELL"):
+            elif V16_ENABLED and _v19_immediate is None and _v21_released is None and action in ("BUY", "SELL"):
                 try:
                     _v16_news, _v16_phase, _v16_ev = self._v16_news_arm_window()
                 except Exception:
@@ -3698,7 +4265,7 @@ class QuantGoldExecutionEngine:
                     self._v18_log_startup_once()
                 except Exception:
                     pass
-            if V17_ENABLED and _v16_released is None and _v19_immediate is None:
+            if V17_ENABLED and _v16_released is None and _v19_immediate is None and _v21_released is None:
                 try:
                     _v17_released = self._v17_cycle(
                         signal_data, current_price,
@@ -3724,6 +4291,9 @@ class QuantGoldExecutionEngine:
             elif _v16_released is not None:
                 if not _v18_diag.get("fail"):
                     _v18_diag["fail"] = "V16_pending_occupies_slot: V16 released this cycle, V17 skipped"
+            elif _v21_released is not None:
+                if not _v18_diag.get("fail"):
+                    _v18_diag["fail"] = "V21_structure_occupies_slot: V21 released this cycle, V17 skipped"
             elif not V17_ENABLED:
                 if not _v18_diag.get("fail"):
                     _v18_diag["fail"] = "V17_ENABLED=False"
@@ -4025,6 +4595,13 @@ class QuantGoldExecutionEngine:
                 active_tier = get_gold_position_tier_spec(len(active_gold_trades))
                 eff_setup_type = "QUANT_GOLD_REVERSAL_FLIP" if is_reversal_flip else (in_memory_limit_setup if in_memory_limit_setup else (active_tier["label"] if is_pyramid else "POS1_M5_M15_POLE_SCALP"))
 
+                # V21: a structure release gets its own setup type so
+                # the V20 loss halt can track it like a V19 deal (see
+                # the dispatch call below) and the journal stays
+                # attributable.
+                if _v21_released is not None:
+                    eff_setup_type = "V21_STRUCTURE"
+
                 if (time.time() - getattr(self, "_last_v14_sig_log", 0.0)) >= 30.0:
                     self._last_v14_sig_log = time.time()
                     logger.info(f"🥇 [QUANT GOLD EXECUTION] Signal Triggered: {action} @ ${signal_data['current_price']:.2f} (Confidence: {confidence:.1f}%, Reversal={is_reversal_flip}, Pyramid={is_pyramid}, Setup={eff_setup_type})")
@@ -4046,7 +4623,7 @@ class QuantGoldExecutionEngine:
                 if _v15_post_news:
                     _v19_cat_surge = True
 
-                if _v16_released is None and _v19_immediate is None:
+                if _v16_released is None and _v19_immediate is None and _v21_released is None:
                     # [V18.0 INSTITUTIONAL QUANT 4-PILLAR ENGINE: SPREAD SHIELD + ANTI-TOP/BOTTOM + H1 ZONE + AUTO-PRUNE]
                     _v18_pruned = []
                     try:
@@ -4255,7 +4832,8 @@ class QuantGoldExecutionEngine:
                     confidence=confidence,
                     is_reversal_flip=is_reversal_flip,
                     is_pyramid=is_pyramid,
-                    is_v19_immediate=(_v19_immediate is not None)
+                    is_v19_immediate=(_v19_immediate is not None),
+                    is_v21_structure=(_v21_released is not None)
                 )
                 dispatched_count = fleet_res.get("dispatched_count", 0)
 
@@ -4347,7 +4925,8 @@ class QuantGoldExecutionEngine:
         confidence: float = 75.0,
         is_reversal_flip: bool = False,
         is_pyramid: bool = False,
-        is_v19_immediate: bool = False
+        is_v19_immediate: bool = False,
+        is_v21_structure: bool = False
     ) -> Dict[str, Any]:
         """
         High-Throughput Concurrent Fan-Out Dispatch (Semaphore 30):
@@ -4689,7 +5268,10 @@ class QuantGoldExecutionEngine:
                     )
                     if order_res.get("success"):
                         deal_id = order_res.get("deal_reference") or order_res.get("dealId", "OK")
-                        if is_v19_immediate:
+                        # V19 immediate deals AND V21 structure deals
+                        # count toward the V20 consecutive-loss halt
+                        # (same tracker).
+                        if is_v19_immediate or is_v21_structure:
                             try:
                                 self._v20_note_v19_deal(cid, str(deal_id))
                             except Exception:
