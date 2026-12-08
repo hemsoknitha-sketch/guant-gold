@@ -52,6 +52,22 @@ This module imports NOTHING from the repo (stdlib only) so it can
 be unit-tested standalone. The engine (execution_engine.py) fetches
 candles, calls these functions, and owns spread / macro / halt /
 cooldown guards.
+
+V21.1 (Dec 8 2026) — log flood + stale levels, TRADING UNCHANGED:
+  - Deception logging is deduped + summarized (V21DeceptionLog):
+    an already-logged (kind, tf, side, level) event logs NOTHING
+    new for 1 h; at most 5 individual lines per cycle; one
+    [V21 DECEPTION SUMMARY] line per cycle carries the counts.
+    ONLY the logging changes — which levels are invalidated and
+    which pendings arm/release is identical to V21.
+  - deception_scan evaluates RECENT swings only (last 100 candles
+    of the TF AND within max(3x ATR(TF), $15.00) of the price).
+    Stale levels (H4 $3637.40 / D1 $3689.38 at price ~$3775 live)
+    produce NO lines and NO levels.
+  - W1/MN data extension DEFERRED: the broker DAY fetch returns
+    ~30 bars per call and the wrapper has no from/to pagination,
+    so W1 (>= 140 D1 bars) and MN (>= 600 D1 bars) cannot be built
+    safely here. Effective V21 range is M1..D1; W1/MN stay SKIPPED.
 """
 
 import logging
@@ -162,6 +178,37 @@ V21_TP_MIN_R = 2.00
 # Structure refresh throttle (seconds) — the broker candle cache is
 # 30 s, so refreshing faster would only re-read the same bars.
 V21_REFRESH_SECONDS = 30.0
+
+# ---------------------------------------------------------------------------
+# V21.1 constants (Dec 8 2026, live evidence: 1,168 LIQ GRAB lines in
+# one journal window + stale H4/D1 levels ~$100 from price).
+# ---------------------------------------------------------------------------
+
+# Deception log volume: the V21 per-key 60 s throttle cannot bound
+# total volume — every historical swing is a DISTINCT key, so a
+# 1,000-bar M1 history yields ~150 distinct grab keys per cycle.
+# V21.1 dedupes by (kind, tf, side, level) with a 1 h TTL and caps
+# individual lines at 5 per cycle; the rest is one summary line.
+V21_DECEPTION_LOG_TTL_SECONDS = 3600.0
+V21_DECEPTION_MAX_LINES_PER_CYCLE = 5
+
+# Recent swings only: a swing is "live" only when it formed within
+# the last V21_SWING_LOOKBACK_BARS closed candles of its TF AND its
+# level sits within max(V21_SWING_MAX_DIST_ATR x ATR(TF),
+# V21_SWING_MAX_DIST_USD) of the current price. Older / farther
+# swings are stale (Dec 8 live: H4 SELL $3637.40, D1 BUY $3689.38
+# at price ~$3775) and must produce NO lines and NO levels.
+V21_SWING_LOOKBACK_BARS = 100
+V21_SWING_MAX_DIST_ATR = 3.0
+V21_SWING_MAX_DIST_USD = 15.00
+
+# W1/MN data (V21.1 audit): the broker DAY fetch returns ~30 bars
+# per call (V21 asked for 250; W1 resampled to 4 bars live), and
+# get_historical_prices has NO from/to pagination — so W1 (needs
+# >= 140 D1 bars) and MN (needs >= 600 D1 bars) cannot be built
+# safely without a large shared-code change. V21.1 DEFERS the W1/MN
+# extension: the [V21 TF SKIP] path stays, and the effective V21
+# range is M1..D1 (documented in the README).
 
 
 # ---------------------------------------------------------------------------
@@ -1214,7 +1261,47 @@ class V21PendingBook:
 # Layer 4 — deception: invalidate levels, never chase a fake break
 # ---------------------------------------------------------------------------
 
-def deception_scan(candles_by_tf, states, atr_m15):
+def _v211_swing_is_live(idx, level, n_closed, atr_tf, current_price,
+                        max_age_bars):
+    """V21.1 recency rule for ONE swing / level: live only when the
+    swing formed within the last `max_age_bars` closed candles AND
+    the level sits within max(3x ATR(TF), $15.00) of the current
+    price. `current_price=None` disables the distance half (the V21
+    fixtures call without a price, so they behave exactly as in
+    V21); the age half always applies. False on any unreadable
+    input — a level that cannot be placed is never trusted."""
+    try:
+        i = int(idx)
+    except Exception:
+        return False
+    if i < 0:
+        return False
+    try:
+        n = int(n_closed)
+    except Exception:
+        return False
+    if max_age_bars is not None:
+        try:
+            if i < n - int(max_age_bars):
+                return False
+        except Exception:
+            return False
+    if current_price is None:
+        return True
+    try:
+        px = float(current_price)
+        lvl = float(level)
+        a = float(atr_tf or 0.0)
+    except Exception:
+        return False
+    if px <= 0 or lvl <= 0:
+        return False
+    return abs(lvl - px) <= max(V21_SWING_MAX_DIST_ATR * a,
+                                V21_SWING_MAX_DIST_USD)
+
+
+def deception_scan(candles_by_tf, states, atr_m15, current_price=None,
+                   max_swing_age_bars=V21_SWING_LOOKBACK_BARS):
     """Scan all TF states for deception footprints. Returns:
       {"grabs": [...], "fake_bos": [...], "pools": [...],
        "invalid_levels": [prices...]}
@@ -1225,7 +1312,19 @@ def deception_scan(candles_by_tf, states, atr_m15):
     - invalid_levels: every grabbed / faked level price — the arm
       step must skip candidates within tolerance of these (a fake
       break is never chased, and a grabbed level is not traded
-      until it is reclaimed by a genuine strong close)."""
+      until it is reclaimed by a genuine strong close).
+
+    V21.1 — RECENT SWINGS ONLY: a swing / BOS event / pool is
+    evaluated only when it is live (see _v211_swing_is_live):
+    formed within the last `max_swing_age_bars` closed candles of
+    its TF AND within max(3x ATR(TF), $15.00) of `current_price`
+    (the distance half is skipped when current_price is None, so
+    the V21 fixtures — which pass no price — behave exactly as in
+    V21). Stale levels produce NO grabs, NO fake-BOS entries, NO
+    pools and NO invalid levels. The pure helpers
+    (detect_liquidity_grab, is_fake_bos, find_liquidity_pools) are
+    UNCHANGED — only the set of inputs handed to them is filtered,
+    so near-price behaviour is identical to V21."""
     tol = sr_tolerance(atr_m15)
     grabs = []
     fake = []
@@ -1237,24 +1336,44 @@ def deception_scan(candles_by_tf, states, atr_m15):
             a = float(st.get("atr", 0.0) or 0.0)
         except Exception:
             a = 0.0
+        closed = closed_candles(candles)
+        n_closed = len(closed)
         swings = st.get("swings") or []
-        for g in detect_liquidity_grab(candles, swings):
+        live_swings = [s for s in swings
+                       if _v211_swing_is_live(s.get("idx"), s.get("price"),
+                                              n_closed, a, current_price,
+                                              max_swing_age_bars)]
+        for g in detect_liquidity_grab(candles, live_swings):
             g = dict(g)
             g["tf"] = tf
             grabs.append(g)
             invalid.append(float(g["level"]))
         for ev_key in ("last_bos", "last_choch"):
             ev = st.get(ev_key) or {}
-            if isinstance(ev, dict) and ev and is_fake_bos(candles, ev, a):
+            if not isinstance(ev, dict) or not ev:
+                continue
+            try:
+                ev_lvl = float(ev.get("level", 0.0) or 0.0)
+                ev_idx = int(ev.get("idx", -1))
+            except Exception:
+                continue
+            if not _v211_swing_is_live(ev_idx, ev_lvl, n_closed, a,
+                                       current_price, max_swing_age_bars):
+                continue
+            if is_fake_bos(candles, ev, a):
                 f = dict(ev)
                 f["tf"] = tf
                 f["why"] = "fake_bos"
                 fake.append(f)
-                try:
-                    invalid.append(float(ev.get("level", 0.0) or 0.0))
-                except Exception:
-                    pass
+                invalid.append(ev_lvl)
         for p in find_liquidity_pools(candles, tol):
+            if current_price is not None:
+                try:
+                    if abs(float(p.get("price", 0.0) or 0.0) - float(current_price)) > max(
+                            V21_SWING_MAX_DIST_ATR * a, V21_SWING_MAX_DIST_USD):
+                        continue
+                except Exception:
+                    continue
             p = dict(p)
             p["tf"] = tf
             pools.append(p)
@@ -1265,3 +1384,155 @@ def deception_scan(candles_by_tf, states, atr_m15):
             ded.append(round(float(px), 2))
     return {"grabs": grabs, "fake_bos": fake, "pools": pools,
             "invalid_levels": ded}
+
+
+# ---------------------------------------------------------------------------
+# V21.1 — deception logging: dedupe + one summary line per cycle
+# ---------------------------------------------------------------------------
+
+class V21DeceptionLog:
+    """Cycle-scoped deception logging (V21.1).
+
+    The V21 engine logged EVERY deception event every cycle via a
+    per-key 60 s throttle — but every historical swing is a DISTINCT
+    key, so a 1,000-bar M1 history produced ~150 LIQ GRAB lines in
+    one second at startup (1,168 lines in one live journal window),
+    drowning the PENDING ARMED / RELEASED lines. This class bounds
+    the volume WITHOUT changing any trading decision:
+      - an event key (kind, tf, side, level) logs at most once per
+        V21_DECEPTION_LOG_TTL_SECONDS (1 h); a repeat logs NOTHING;
+      - at most V21_DECEPTION_MAX_LINES_PER_CYCLE (5) individual
+        lines are emitted per cycle (grabs first, then fake BOS,
+        then pools); the rest are counted in the summary;
+      - every cycle emits ONE [V21 DECEPTION SUMMARY] line with
+        the counts (the engine formats it from summary()).
+    The class never touches invalidation or arming: it only decides
+    WHAT IS LOGGED from an already-computed deception_scan result.
+    It never raises (a bad event is skipped, never stored)."""
+
+    def __init__(self, ttl_seconds=V21_DECEPTION_LOG_TTL_SECONDS,
+                 max_lines=V21_DECEPTION_MAX_LINES_PER_CYCLE):
+        try:
+            self._ttl = float(ttl_seconds or 0.0)
+        except Exception:
+            self._ttl = 3600.0
+        if self._ttl <= 0:
+            self._ttl = 3600.0
+        try:
+            self._max = int(max_lines or 0)
+        except Exception:
+            self._max = 5
+        if self._max <= 0:
+            self._max = 5
+        self._seen = {}  # (kind, tf, side, level) -> ts of last log
+
+    def _prune(self, now):
+        try:
+            for k in [k for k, t in self._seen.items()
+                      if now - t >= self._ttl]:
+                del self._seen[k]
+        except Exception:
+            pass
+
+    def _is_new(self, key, now):
+        try:
+            last = self._seen.get(key)
+        except Exception:
+            last = None
+        if last is None:
+            return True
+        try:
+            return (float(now) - float(last)) >= self._ttl
+        except Exception:
+            return True
+
+    def emit(self, dec, now=None):
+        """Take a deception_scan result and return (lines, summary).
+        `lines` is a list of (level, message) tuples — at most
+        max_lines, only NEW events (kind, tf, side, level not seen
+        within TTL). `summary` counts the cycle: new_* (events seen
+        for the first time this cycle, whether or not they got an
+        individual line), logged (the number of individual lines
+        returned), suppressed (events already seen within TTL),
+        total_* (everything detected). `dec` is never mutated.
+        Safe to call with None / {} / bad types — returns ([],
+        zero summary)."""
+        ts = float(now if now is not None else time.time())
+        zero = {"new_grabs": 0, "new_fake_bos": 0, "new_pools": 0,
+                "logged": 0, "suppressed": 0,
+                "total_grabs": 0, "total_fake_bos": 0, "total_pools": 0}
+        if not isinstance(dec, dict):
+            return ([], dict(zero))
+        self._prune(ts)
+        grabs = dec.get("grabs") or []
+        fake = dec.get("fake_bos") or []
+        pools = dec.get("pools") or []
+        if not isinstance(grabs, list):
+            grabs = []
+        if not isinstance(fake, list):
+            fake = []
+        if not isinstance(pools, list):
+            pools = []
+        summary = dict(zero)
+        summary["total_grabs"] = len(grabs)
+        summary["total_fake_bos"] = len(fake)
+        summary["total_pools"] = len(pools)
+        lines = []
+
+        def _key(kind, tf, side, level):
+            try:
+                return (str(kind), str(tf), str(side), round(float(level), 2))
+            except Exception:
+                return None
+
+        def _take(kind, tf, side, level, msg_level, msg):
+            k = _key(kind, tf, side, level)
+            if k is None:
+                return
+            if not self._is_new(k, ts):
+                summary["suppressed"] += 1
+                return
+            # new event: count it, remember it, emit a line if budget left
+            if kind == "GRAB":
+                summary["new_grabs"] += 1
+            elif kind == "FAKE_BOS":
+                summary["new_fake_bos"] += 1
+            else:
+                summary["new_pools"] += 1
+            self._seen[k] = ts
+            if len(lines) < self._max:
+                lines.append((msg_level, msg))
+                summary["logged"] += 1
+
+        for g in grabs:
+            if not isinstance(g, dict):
+                continue
+            try:
+                lvl = float(g.get("level", 0.0) or 0.0)
+            except Exception:
+                continue
+            _take("GRAB", g.get("tf", "?"), g.get("kind", "?"), lvl, "warning",
+                  "[V21 LIQ GRAB] %s %s swept $%.2f (wick beyond, close back inside) — level invalidated, break NOT chased" % (
+                      str(g.get("tf", "?")), str(g.get("kind", "?")), lvl))
+        for f in fake:
+            if not isinstance(f, dict):
+                continue
+            try:
+                lvl = float(f.get("level", 0.0) or 0.0)
+            except Exception:
+                continue
+            _take("FAKE_BOS", f.get("tf", "?"), f.get("direction", "?"), lvl, "warning",
+                  "[V21 FAKE BOS] %s %s break @ $%.2f is fake (weak close or back inside) — level invalidated" % (
+                      str(f.get("tf", "?")), str(f.get("direction", "?")), lvl))
+        for p in pools:
+            if not isinstance(p, dict):
+                continue
+            try:
+                lvl = float(p.get("price", 0.0) or 0.0)
+                cnt = int(p.get("count", 0) or 0)
+            except Exception:
+                continue
+            _take("POOL", p.get("tf", "?"), p.get("kind", "?"), lvl, "info",
+                  "[V21 LIQ POOL] %s %s liquidity $%.2f (x%d equal extremes) — expect a grab before the real move" % (
+                      str(p.get("tf", "?")), str(p.get("kind", "?")), lvl, cnt))
+        return (lines, summary)

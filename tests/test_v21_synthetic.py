@@ -704,9 +704,18 @@ check("the V21 module itself contains no confidence identifier and no V19 call",
       and "V19_CONF_MIN" not in mod_src)
 check("the dispatch neutral floor is 75.0 (the V16/V17 release floor, not a score)",
       _v21_consts.get("V21_CONF_NEUTRAL") == 75.0)
+# V21.1 NOTE (Dec 8 2026): the [V21 LIQ GRAB] / [V21 LIQ POOL] tag
+# strings MOVED from the engine into the module (V21DeceptionLog in
+# execution/v21_structure.py) — the V21.1 flood fix logs deception
+# events ONLY through that class (dedupe 1 h + max 5 lines/cycle +
+# one [V21 DECEPTION SUMMARY] from the engine). The tags are still
+# emitted with the EXACT same strings (see tests/test_v21_1_synthetic.py
+# B2/C5); only their source file changed. This check therefore
+# requires the tags in the module and the SUMMARY tag in the engine.
 check("V21 log tags exist: STRUCTURE / PENDING ARMED-RELEASED-EXPIRED / LIQ GRAB / LIQ POOL",
       "[V21 STRUCTURE]" in ee_src and "[V21 PENDING RELEASED]" in ee_src
-      and "[V21 LIQ GRAB]" in ee_src and "[V21 LIQ POOL]" in ee_src
+      and "[V21 LIQ GRAB]" in mod_src and "[V21 LIQ POOL]" in mod_src
+      and "[V21 DECEPTION SUMMARY]" in ee_src
       and "[V21 PENDING ARMED]" in mod_src and "[V21 PENDING EXPIRED]" in mod_src)
 check("the V21 header documents the mode + what is removed + no promise",
       "V21 (Dec 8 2026)" in ee_src

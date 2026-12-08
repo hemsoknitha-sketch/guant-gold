@@ -56,7 +56,8 @@ try:
         structure_state, find_fvg, find_order_blocks,
         mtf_alignment, arm_candidates,
         arm_block_reasons, v21_spread_ok, v21_macro_ok,
-        confirm_release, V21PendingBook, deception_scan)
+        confirm_release, V21PendingBook, deception_scan,
+        V21DeceptionLog)
     _V21 = True
 except (ImportError, ValueError):
     try:
@@ -69,7 +70,8 @@ except (ImportError, ValueError):
             structure_state, find_fvg, find_order_blocks,
             mtf_alignment, arm_candidates,
             arm_block_reasons, v21_spread_ok, v21_macro_ok,
-            confirm_release, V21PendingBook, deception_scan)
+            confirm_release, V21PendingBook, deception_scan,
+            V21DeceptionLog)
         _V21 = True
     except (ImportError, ValueError):
         _V21 = None
@@ -388,6 +390,11 @@ V20_LOSS_HALT_COUNT = 2         # consecutive V19 losses that halt a user
 #       NO win rate and NO profit are promised by V21 — they are
 #       MEASURED on the first 20-30 live V21 trades.
 # V21_ENABLED = False restores exact V20.2 behaviour.
+# V21.1 (Dec 8 2026): deception logging deduped + summarized
+# (V21DeceptionLog, 1 h TTL, max 5 lines/cycle + summary) and the
+# deception scan evaluates recent swings only (see v21_structure).
+# Trading behaviour is UNCHANGED; W1/MN extension deferred
+# (effective range M1..D1 — see the V21.1 README).
 V21_ENABLED = True
 V21_CONF_NEUTRAL = 75.0   # dispatch neutral floor for structure releases (== V16/V17 release floor)
 
@@ -752,11 +759,14 @@ class QuantGoldExecutionEngine:
         self._v21_last_release_ts = {}  # direction -> ts (60 s cooldown)
         self._v21_last_log_ts = {}      # dedupe key -> ts (release waits)
         self._v21_unavailable_logged = False
+        self._v21_deception_log = None  # V21.1 V21DeceptionLog (dedupe + summary)
         try:
             if _V21 is not None:
                 self._v21_book = V21PendingBook(log=self._v21_book_log)
+                self._v21_deception_log = V21DeceptionLog()
         except Exception:
             self._v21_book = None
+            self._v21_deception_log = None
         self._last_signal_data: Optional[Dict[str, Any]] = None
         self._last_signal_ts: float = 0.0
 
@@ -2537,28 +2547,43 @@ class QuantGoldExecutionEngine:
         except Exception:
             pass
         # Deception scan: grabs + fake BOS invalidate levels; pools
-        # are logged for visibility.
+        # are logged for visibility. V21.1: the scan evaluates
+        # RECENT swings only (current_price passed in), and logging
+        # goes through V21DeceptionLog — dedupe (1 h per event key)
+        # + max 5 individual lines per cycle + ONE summary line.
+        # The invalidation itself is unchanged (dec drives
+        # invalid_levels exactly as in V21); only the log volume
+        # changes.
         try:
             atr_m15 = float((states.get("M15") or {}).get("atr", 0.0) or 0.0)
-            dec = deception_scan(candles_by_tf, states, atr_m15)
+            dec = deception_scan(candles_by_tf, states, atr_m15,
+                                 current_price=current_price)
         except Exception:
             dec = {"grabs": [], "fake_bos": [], "pools": [], "invalid_levels": []}
         invalid_levels = list(dec.get("invalid_levels") or [])
-        for g in (dec.get("grabs") or []):
-            self._v21_deduped("grab:%s:%.2f" % (str(g.get("tf", "?")), float(g.get("level", 0.0) or 0.0)),
-                              "[V21 LIQ GRAB] %s %s swept $%.2f (wick beyond, close back inside) — level invalidated, break NOT chased" % (
-                                  str(g.get("tf", "?")), str(g.get("kind", "?")),
-                                  float(g.get("level", 0.0) or 0.0)), level="warning")
-        for f in (dec.get("fake_bos") or []):
-            self._v21_deduped("fakebos:%s:%.2f" % (str(f.get("tf", "?")), float(f.get("level", 0.0) or 0.0)),
-                              "[V21 FAKE BOS] %s %s break @ $%.2f is fake (weak close or back inside) — level invalidated" % (
-                                  str(f.get("tf", "?")), str(f.get("direction", "?")),
-                                  float(f.get("level", 0.0) or 0.0)), level="warning")
-        for p in (dec.get("pools") or [])[:4]:
-            self._v21_deduped("pool:%s:%.2f" % (str(p.get("tf", "?")), float(p.get("price", 0.0) or 0.0)),
-                              "[V21 LIQ POOL] %s %s liquidity $%.2f (x%d equal extremes) — expect a grab before the real move" % (
-                                  str(p.get("tf", "?")), str(p.get("kind", "?")),
-                                  float(p.get("price", 0.0) or 0.0), int(p.get("count", 0) or 0)))
+        try:
+            _dec_log = getattr(self, "_v21_deception_log", None)
+            if _dec_log is None and _V21 is not None:
+                _dec_log = V21DeceptionLog()
+                self._v21_deception_log = _dec_log
+            if _dec_log is not None:
+                _lines, _summary = _dec_log.emit(dec, now=now)
+                for _lvl, _msg in _lines:
+                    if _lvl == "warning":
+                        logger.warning(_msg)
+                    else:
+                        logger.info(_msg)
+                logger.info("[V21 DECEPTION SUMMARY] new_grabs=%d new_fake_bos=%d new_pools=%d logged=%d suppressed=%d total_grabs=%d total_fake_bos=%d total_pools=%d" % (
+                    int(_summary.get("new_grabs", 0) or 0),
+                    int(_summary.get("new_fake_bos", 0) or 0),
+                    int(_summary.get("new_pools", 0) or 0),
+                    int(_summary.get("logged", 0) or 0),
+                    int(_summary.get("suppressed", 0) or 0),
+                    int(_summary.get("total_grabs", 0) or 0),
+                    int(_summary.get("total_fake_bos", 0) or 0),
+                    int(_summary.get("total_pools", 0) or 0)))
+        except Exception:
+            pass
         # Arm structure candidates (structure rules in the module;
         # spread + macro gates here).
         try:
