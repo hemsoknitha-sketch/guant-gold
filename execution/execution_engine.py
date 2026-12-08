@@ -267,6 +267,148 @@ V20_MACRO_MAX_AGE_SECONDS = 600.0  # macro reading older than 10 min -> fail ope
 V20_LOSS_HALT_COUNT = 2         # consecutive V19 losses that halt a user
 
 
+# ============================================================ V20.1 (Dec 8 2026)
+# "Super Smart" - harvest MORE profit + HIGHER win rate, built on V20
+# after the Dec 7-8 funds/leverage audit (54 Sinath trades, the truth):
+# winners avg favourable move +$3.13 but bank only ~+$0.49 (trail locks
+# 56% of the move at small profits, then the position retraces to the
+# trail/SL); losers avg adverse move -$8.10 and 8 of 9 run the FULL SL
+# (-$8.66..-9.50) because the V13 early cut NEVER fired (see repair
+# below). V20.1 fixes BOTH sides, and NOTHING else:
+#   (a) RATCHET TRAIL 75/85/90% (was 56/68/78%): at the avg win move
+#       +3.13 pts the trail now locks +2.35 pts instead of +1.75 pts.
+#       Same start (+2.50 pts), same safety rails (SL >= 0.40 better,
+#       >= max(0.85, spread*1.5) from price, 5 s cooldown), same
+#       broker call (update_position_stops - PROVEN: 68 MODIFIED rows).
+#   (b) PEAK LOCK FULL CLOSE (no partial): when the SAME exhaustion
+#       triggers as the V15 partial fire (Kalman flip / M5 wick >= 35%
+#       / score flip) at >= +3.00 pts / +$1.00 AND the 50% partial has
+#       NOT already banked, close the WHOLE position at market. A full
+#       close always works on Capital.com; a partial does NOT ([V15
+#       PARTIAL FAILED] Dec 7 15:43:22 - partials refused on hedging
+#       accounts). If the partial DID bank, the runner keeps riding
+#       with the ratchet trail. This banks the peak BEFORE the retrace
+#       instead of after it (Flash Shock/APEX wait for >= 28% retrace).
+#   (c) EARLY ADVERSE CUT: a position at <= -3.00 pts, aged >= 5 min,
+#       that never showed +1.00 pts of profit is simply wrong - cut it
+#       at market instead of riding to the $8.40 SL. Backward-looking
+#       estimate on the Dec 7-8 losers: saves ~$0.65-0.78 per 0.12 oz
+#       loser (8 of 9 losers ran -$8.66..-9.50; all held >= 6.9 min).
+#       Manual trades are EXEMPT (V15 rescue cut still covers them).
+#   (d) V13 EARLY-CUT REPAIR (bugfix, NOT flag-gated): the V13 block
+#       used bare names _dl/_lu that were never defined anywhere in
+#       the file - NameError swallowed by its except, so the designed
+#       -3.80 (opposite force) / -6.20 (hard) cut NEVER fired live.
+#       That is WHY every V20-era loser ran to full SL. V20.1 gives
+#       the tracker real instance dicts. If V20_1_ENABLED=False the
+#       (a)-(c) features and (e) are off, but this repair stays: it
+#       makes designed V13 behaviour work, it is not a new feature.
+#   (e) LOSS-HALT PERSISTENCE: the V20 halt counter lives in RAM and
+#       is wiped by a service restart (Dec 7 23:00 UTC restart proved
+#       it - a halted user would trade again). V20.1 also writes
+#       today's counter/halt to system_settings (v201_halt_<user>)
+#       and restores it on first lookup after a restart.
+# V20_1_ENABLED = False restores exact V20 behaviour for (a)-(c)
+# and (e) (the V13 repair in (d) stays - see above).
+# Verified ONLY by py_compile + synthetic tests (same pattern as V20).
+# NO backtest (no intra-trade price path in the CSVs), NO DEMO, NO
+# live proof. Judge on the next 20-30 Sinath system trades: PF > 1.0,
+# avg win >= avg loss, max loss <= $5, zero -$10 losses.
+V20_1_ENABLED = True
+V20_1_LOCK_FRAC_LOW = 0.75      # pnl < 6.5 pts (V15: 0.56)
+V20_1_LOCK_FRAC_MID = 0.85      # 6.5-12 pts (V15: 0.68)
+V20_1_LOCK_FRAC_HIGH = 0.90     # >= 12 pts (V15: 0.78)
+V20_1_PEAK_CLOSE_PTS = 3.00     # peak lock needs >= +3.00 pts
+V20_1_PEAK_CLOSE_USD = 1.00     # ... and >= +$1.00
+V20_1_PEAK_WICK = 0.35          # M5 reversal wick >= 35%
+V20_1_EARLY_CUT_PTS = -3.00     # early cut at <= -3.00 pts
+V20_1_EARLY_CUT_MIN_AGE_MIN = 5.0   # ... aged >= 5 min
+V20_1_EARLY_CUT_MAX_PEAK_PTS = 1.00  # ... never showed +1.00 pts
+
+
+def _v20_1_lock_frac(pnl_pts):
+    """V20.1 ratchet lock fraction: 75% / 85% / 90% of the favourable
+    move (V15: 56% / 68% / 78%). Pure - tested by test_v20_1."""
+    try:
+        p = float(pnl_pts or 0.0)
+    except Exception:
+        p = 0.0
+    if p >= 12.0:
+        return V20_1_LOCK_FRAC_HIGH
+    if p >= 6.5:
+        return V20_1_LOCK_FRAC_MID
+    return V20_1_LOCK_FRAC_LOW
+
+
+def _v20_1_exhaustion_trigger(direction, kalman_vel, wick, score):
+    """V20.1 peak-exhaustion trigger - the SAME three signals the V15
+    partial uses (Kalman velocity flipped against the position, M5
+    reversal wick >= 35%, weighted score flipped). Any one fires.
+    None inputs mean 'signal unavailable' (no trigger from that one).
+    Returns (triggered: bool, why: str). Pure - tested by test_v20_1."""
+    try:
+        d = str(direction or "BUY").upper()
+        if kalman_vel is not None:
+            try:
+                v = float(kalman_vel)
+            except Exception:
+                v = 0.0
+            if (d == "BUY" and v < 0) or (d == "SELL" and v > 0):
+                return True, "Kalman velocity flipped (%+.2f)" % v
+        if wick is not None:
+            try:
+                w = float(wick)
+            except Exception:
+                w = 0.0
+            if w >= V20_1_PEAK_WICK:
+                return True, "exhaustion wick %.0f%% >= 35%%" % (w * 100.0)
+        if score is not None:
+            try:
+                s = float(score)
+            except Exception:
+                s = 0.0
+            if (d == "BUY" and s < 0) or (d == "SELL" and s > 0):
+                return True, "weighted score flipped (%+.1f)" % s
+    except Exception:
+        return False, ""
+    return False, ""
+
+
+def _v20_1_early_cut(pnl_pts, age_min, peak_pts):
+    """V20.1 early adverse cut: a position at <= -3.00 pts, aged >= 5
+    min, that never showed +1.00 pts of profit is simply wrong - cut
+    it instead of riding to the $8.40 SL. Pure - tested by test_v20_1."""
+    try:
+        if float(pnl_pts or 0.0) > V20_1_EARLY_CUT_PTS:
+            return False
+        if float(age_min or 0.0) < V20_1_EARLY_CUT_MIN_AGE_MIN:
+            return False
+        if float(peak_pts or 0.0) >= V20_1_EARLY_CUT_MAX_PEAK_PTS:
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def _v20_1_peak_close(pnl_pts, upl, exhausted, p1_done):
+    """V20.1 peak lock: full close when the position is >= +3.00 pts /
+    +$1.00 AND an exhaustion trigger fired AND the V15 50% partial
+    has NOT already banked (the runner keeps riding then). Pure -
+    tested by test_v20_1."""
+    try:
+        if bool(p1_done):
+            return False
+        if not bool(exhausted):
+            return False
+        if float(pnl_pts or 0.0) < V20_1_PEAK_CLOSE_PTS:
+            return False
+        if float(upl or 0.0) < V20_1_PEAK_CLOSE_USD:
+            return False
+        return True
+    except Exception:
+        return False
+
+
 def _v17_matrix_module():
     """Lazy import of the cleaned TV matrix (None when unavailable -
     V17 then falls back to exact V16 behaviour, never crashes)."""
@@ -609,6 +751,12 @@ class QuantGoldExecutionEngine:
         # V15: deals where Capital.com refused a partial close (DELETE is
         # full-row only on hedging accounts) — do not retry every cycle.
         self._v15_partial_unsupported: Dict[str, float] = {}
+        # V20.1: repair of the V13 early-cut tracker. The V13 block used
+        # bare names _dl/_lu that were never defined anywhere (NameError
+        # swallowed by its except) - the -3.80/-6.20 cut NEVER fired live.
+        # These instance dicts are the trackers it should have used.
+        self._v201_cut_tracker: Dict[str, int] = {}
+        self._v201_cut_lockout: Dict[str, float] = {}
         self._last_signal_data: Optional[Dict[str, Any]] = None
         self._last_signal_ts: float = 0.0
 
@@ -2046,6 +2194,31 @@ class QuantGoldExecutionEngine:
                 st["halt_logged"] = False
             elif today and not st.get("halt_day"):
                 st["halt_day"] = today
+            # V20.1: persist the halt across service restarts. RAM state
+            # is wiped on restart (Dec 7 23:00 UTC restart proved it);
+            # a halted user who restarts would otherwise trade again.
+            # On first lookup with an empty RAM counter, restore
+            # today's record from system_settings (never raises).
+            # globals().get: the flag must never NameError this lookup
+            # (a broken lookup would return a fresh dict and the halt
+            # would silently stop working).
+            if globals().get("V20_1_ENABLED", False) and int(st.get("losses", 0) or 0) == 0 and not st.get("halted"):
+                try:
+                    _db_get = getattr(db, "get_system_setting", None)
+                    if callable(_db_get):
+                        _raw = _db_get("v201_halt_%s" % key)
+                        if isinstance(_raw, str) and _raw:
+                            _parts = _raw.split("|")
+                            if len(_parts) == 3 and _parts[0] == today:
+                                _l = int(_parts[1])
+                                _h = _parts[2] == "1"
+                                if _l > 0 or _h:
+                                    st["losses"] = _l
+                                    st["halted"] = _h
+                                    st["halt_day"] = today
+                                    st["halt_logged"] = bool(_h)
+                except Exception:
+                    pass
             return st
         except Exception:
             return {"losses": 0, "halted": False, "halt_day": "", "halt_logged": False}
@@ -2152,6 +2325,10 @@ class QuantGoldExecutionEngine:
                 st["losses"] = 0
                 st["halted"] = False
                 st["halt_logged"] = False
+                try:
+                    self._v20_1_persist_halt(user_id, st)
+                except Exception:
+                    pass
                 return
             st["losses"] = int(st.get("losses", 0) or 0) + 1
             if int(st.get("losses", 0)) >= V20_LOSS_HALT_COUNT and not st.get("halted"):
@@ -2162,6 +2339,30 @@ class QuantGoldExecutionEngine:
                     pass
                 st["halt_logged"] = True
                 logger.info("[V20 LOSS HALT] user %s: %d consecutive V19 losses \u2014 new entries halted until UTC midnight" % (user_id, int(st["losses"])))
+            try:
+                self._v20_1_persist_halt(user_id, st)
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    def _v20_1_persist_halt(self, user_id, st):
+        """Write today's loss-halt state to system_settings so a service
+        restart cannot wipe it (V20.1 only; key v201_halt_<user> =
+        "<YYYY-MM-DD>|<losses>|<halted 0/1>"). Never raises."""
+        if not globals().get("V20_1_ENABLED", False):
+            return
+        try:
+            _db_set = getattr(db, "update_system_setting", None)
+            if not callable(_db_set):
+                return
+            _day = ""
+            try:
+                _day = self._v20_today_utc()
+            except Exception:
+                _day = str((st or {}).get("halt_day", ""))
+            _db_set("v201_halt_%s" % str(user_id),
+                    "%s|%d|%d" % (_day, int((st or {}).get("losses", 0) or 0), 1 if (st or {}).get("halted") else 0))
         except Exception:
             pass
 
@@ -5239,10 +5440,14 @@ class QuantGoldExecutionEngine:
                         _hard_cut = (pnl_pts <= -6.20)
                         if _opp_force or _hard_cut:
                             _cut_tag = "V13_HARD_SL_CAP" if _hard_cut else "V13_EARLY_INVALIDATION_CUT"
-                            _dl[dir_side] = int(_dl.get(dir_side, 0)) + 1
-                            _dl["SELL" if dir_side == "BUY" else "BUY"] = 0
-                            if _dl[dir_side] >= 2:
-                                _lu[dir_side] = time.time() + 1200.0
+                            # V20.1 REPAIR: _dl/_lu were never defined
+                            # anywhere (NameError -> this cut NEVER fired
+                            # live - every V20-era loser ran to full SL).
+                            _ct = self._v201_cut_tracker
+                            _ct[dir_side] = int(_ct.get(dir_side, 0)) + 1
+                            _ct["SELL" if dir_side == "BUY" else "BUY"] = 0
+                            if _ct[dir_side] >= 2:
+                                self._v201_cut_lockout[dir_side] = time.time() + 1200.0
                             logger.warning(f"[{_cut_tag}] Cutting wrong-way {dir_side} #{deal_id} @ ${curr_p:.2f} (Loss: {pnl_pts:+.2f} pts / ${upl:+.2f})")
                             _ec_eng = capital_engine.get_user_capital_engine(int(cid), is_demo=bool(is_demo))
                             if _ec_eng:
@@ -5253,6 +5458,33 @@ class QuantGoldExecutionEngine:
                             continue
                     except Exception as _e_ec:
                         logger.debug(f"V13 Early cut check note: {_e_ec}")
+
+                # [V20.1 EARLY ADVERSE CUT] The V13 cut above needs the
+                # opposite force >= 64% (or -6.20 hard). V20.1 adds a
+                # simpler rule for positions that are simply wrong and
+                # never showed a profit: at -3.00 pts, aged >= 5 min,
+                # peak < +1.00 pts, cut the whole position at market
+                # instead of riding to the $8.40 SL. Manual trades are
+                # EXEMPT here (the V15 rescue cut still covers them).
+                # Dec 7-8 data: 8 of 9 V20-era losses ran -$8.66..-9.50
+                # to SL; a -3.00 cut would have banked the same
+                # direction call for ~$0.65-0.78 less per 0.12 oz loser.
+                # Backward-looking estimate, not a promise.
+                if V20_1_ENABLED and not is_manual_trade and pnl_pts <= V20_1_EARLY_CUT_PTS and cid:
+                    try:
+                        _ots = float(tr.get("open_time_ts") or tr.get("timestamp") or 0.0)
+                        _age_min = (now - _ots) / 60.0 if _ots > 0 else -1.0
+                        if _v20_1_early_cut(pnl_pts, _age_min, current_peak_pts):
+                            logger.info(f"✂️ [V20.1 EARLY CUT] Cutting wrong-way {dir_side} #{deal_id} @ ${curr_p:.2f} (Loss: {pnl_pts:+.2f} pts / ${upl:+.2f}, age {_age_min:.1f} min, peak {current_peak_pts:+.2f} pts) instead of riding to SL.")
+                            _ec2_eng = capital_engine.get_user_capital_engine(int(cid), is_demo=bool(is_demo))
+                            if _ec2_eng:
+                                await asyncio.to_thread(_ec2_eng.close_position, deal_id=str(deal_id))
+                            if hasattr(db, "update_capital_auto_trade_close"):
+                                db.update_capital_auto_trade_close(str(deal_id), exit_price=curr_p, pnl=upl)
+                            self._clear_active_trade(deal_id, cooldown=45.0, direction=dir_side)
+                            continue
+                    except Exception as _e_v201ec:
+                        logger.debug(f"V20.1 early cut note: {_e_v201ec}")
 
                 # APEX_HARVEST_FLIP_V5: Instant Top/Bottom TP & Bi-Directional Flip Engine
                 is_apex_tp = False
@@ -5353,7 +5585,12 @@ class QuantGoldExecutionEngine:
                     # A trail at 1.35 pts locked 56% = +$0.55 wins, which is
                     # exactly the Dec 3-4 CSV pattern (33 wins < $1).
                     if not is_apex_tp and pnl_pts >= (V15_WAVE_TRAIL_START_PTS if V15_ENABLED else 1.35) and cid:
-                        _lock_frac = 0.78 if pnl_pts >= 12.0 else (0.68 if pnl_pts >= 6.5 else 0.56)
+                        # V20.1: lock 75/85/90% of the move (was 56/68/78%).
+                        # At the Dec 7-8 avg win move +3.13 pts that locks
+                        # +2.35 pts instead of +1.75 pts. Same start
+                        # (+2.50 pts), same safety rails (0.40 better,
+                        # 0.85/spread*1.5 from price, 5 s cooldown).
+                        _lock_frac = _v20_1_lock_frac(pnl_pts) if V20_1_ENABLED else (0.78 if pnl_pts >= 12.0 else (0.68 if pnl_pts >= 6.5 else 0.56))
                         _step_sl = round((entry_p + pnl_pts * _lock_frac) if dir_side == "BUY" else (entry_p - pnl_pts * _lock_frac), 2)
                         if not hasattr(self, "_wave_sl_cache"):
                             self._wave_sl_cache = {}
@@ -5398,7 +5635,7 @@ class QuantGoldExecutionEngine:
                                 if pnl_pts < 4.50:
                                     pass
                                 else:
-                                    logger.info(f"🛡️📈 [PROGRESSIVE WAVE TRAIL] Ratcheted {dir_side} #{deal_id} SL -> ${_step_sl:.2f} (locking {_lock_frac*100:.0f}% of +{pnl_pts:.2f} pts)")
+                                    logger.info(f"🛡️📈 [PROGRESSIVE WAVE TRAIL]{' [V20.1]' if V20_1_ENABLED else ''} Ratcheted {dir_side} #{deal_id} SL -> ${_step_sl:.2f} (locking {_lock_frac*100:.0f}% of +{pnl_pts:.2f} pts)")
                 except Exception as _e_apx:
                     logger.debug(f"Apex TP evaluation note: {_e_apx}")
 
@@ -5590,6 +5827,52 @@ class QuantGoldExecutionEngine:
                                     logger.info(f"💰 [V15 PARTIAL 30%] {dir_side} #{deal_id} banked {_p2_sz} lot @ +{pnl_pts:.2f} pts (${upl:+.2f}) | runner 20% riding.")
                     except Exception as _e_v15p:
                         logger.debug(f"V15 partial exit note: {_e_v15p}")
+                    # --- (a3) V20.1 PEAK LOCK (full close, NO partial) ---
+                    # The V15 exhaustion partial above banks 50% at the
+                    # first climax - but Capital.com REFUSES partial
+                    # closes on hedging accounts ([V15 PARTIAL FAILED]
+                    # Dec 7 15:43:22), so the whole position keeps riding
+                    # and retraces to the trail/SL. V20.1 does NOT use a
+                    # partial: when the SAME exhaustion triggers fire
+                    # (Kalman flip / M5 wick >= 35% / score flip) at
+                    # >= +3.00 pts / +$1.00 AND the 50% partial has NOT
+                    # already banked for this deal, close the WHOLE
+                    # position at market - a full close always works.
+                    # If the partial DID bank, the runner keeps riding
+                    # with the ratchet trail (this block skips it).
+                    if V20_1_ENABLED and not is_manual_trade and cid:
+                        try:
+                            _p1_done = bool(self._v15_partial_state.get(str(deal_id), {}).get("p1", False))
+                            try:
+                                _vel201 = float((self.mtf_engine.get_kalman_velocity() or {}).get("velocity", 0.0) or 0.0)
+                            except Exception:
+                                _vel201 = 0.0
+                            _wick201 = None
+                            try:
+                                _cand201 = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)("M5")
+                                if _cand201 is not None and len(_cand201) >= 2:
+                                    _cl201 = _cand201.iloc[-1]
+                                    _o201, _h201, _l201, _c201 = float(_cl201["open"]), float(_cl201["high"]), float(_cl201["low"]), float(_cl201["close"])
+                                    _rng201 = max(0.15, _h201 - _l201)
+                                    _wick201 = ((_h201 - max(_o201, _c201)) / _rng201) if dir_side == "BUY" else ((min(_o201, _c201) - _l201) / _rng201)
+                            except Exception:
+                                _wick201 = None
+                            _ws201 = None
+                            try:
+                                _ws201 = float(self.get_cached_gold_signal().get("mtf_summary", {}).get("weighted_score", 0.0) or 0.0)
+                            except Exception:
+                                _ws201 = None
+                            _exh201, _why201 = _v20_1_exhaustion_trigger(dir_side, _vel201, _wick201, _ws201)
+                            if _v20_1_peak_close(pnl_pts, upl, _exh201, _p1_done):
+                                logger.info(f"💰 [V20.1 PEAK LOCK] {dir_side} #{deal_id} banked whole @ +{pnl_pts:.2f} pts (${upl:+.2f}) | {_why201} | partial refused/unavailable, full close instead.")
+                                _u_eng201 = capital_engine.get_user_capital_engine(cid, is_demo=is_demo)
+                                await asyncio.to_thread(_u_eng201.close_position, deal_id=deal_id)
+                                if hasattr(db, "update_capital_auto_trade_close"):
+                                    db.update_capital_auto_trade_close(deal_id, exit_price=curr_p, pnl=upl)
+                                self._clear_active_trade(deal_key, cooldown=20.0, direction=dir_side)
+                                continue
+                        except Exception as _e_v201pl:
+                            logger.debug(f"V20.1 peak lock note: {_e_v201pl}")
                     # --- (b) rescue cut — ALSO for manual/adopted trades ---
                     try:
                         _rescue = False
