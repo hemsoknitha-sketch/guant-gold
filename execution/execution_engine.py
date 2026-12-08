@@ -266,6 +266,39 @@ V20_MACRO_MIN_BIAS = 8.0        # |macro bias| >= 8.0 pts + opposing -> block
 V20_MACRO_MAX_AGE_SECONDS = 600.0  # macro reading older than 10 min -> fail open
 V20_LOSS_HALT_COUNT = 2         # consecutive V19 losses that halt a user
 
+# ============================================================ V20.2 (Dec 8 2026)
+# "V13 early-cut tracker repair ONLY" - built on V20 (e036baa) after
+# V20.1 was rolled back (balance stop rule triggered Dec 8, $24.09 <
+# $24.45). V20.1's ratchet trail, Peak Lock, early cut (-3.00) and
+# halt persistence are NOT in this release - V20.2 is V20 plus ONE
+# bugfix, and NOTHING else.
+#   THE BUG: the V13 early-cut block (opposite force >= 64% + Kalman
+#       at <= -3.80 pts, or hard cut at <= -6.20 pts) counted cuts in
+#       bare names _dl/_lu that were never defined anywhere in the
+#       file. The first cut attempt raised NameError, swallowed by
+#       the block's own except, so the designed -3.80/-6.20 cut NEVER
+#       fired live on V20 or earlier - every V20-era loser ran the
+#       full $8.40 SL (-$8.66..-9.50 moves).
+#   THE FIX: the block now uses real instance dicts
+#       self._v202_cut_tracker / self._v202_cut_lockout (init in
+#       __init__), same logic otherwise: per-direction cut count,
+#       opposite direction reset, lockout 1200 s after 2 cuts in one
+#       direction. No flag gates it - it is a bugfix, like V20.1's
+#       repair, and it is the ONLY change in this release.
+#   LIVE PROOF (from V20.1's run, Dec 8 04:10-04:42 UTC): the same
+#       repair cut 3 Sinath BUYs at -5.16 pts (-$0.62), -4.54 pts
+#       (-$0.54) and -4.03 pts (-$0.20 log) instead of full SL
+#       (-$0.84/-$1.01), saving ~$0.47-0.71 per cut. The V20.2
+#       package itself is verified only by py_compile + synthetic
+#       tests + regression suites (no backtest, no DEMO, no live
+#       proof for the package as a whole).
+#   NOT included: V20_1_ENABLED / ratchet 75/85/90 / Peak Lock /
+#       V20.1 early cut / halt persistence (v201_halt_*). The
+#       pre-existing "V20_1_MACRO_TREND" strings in the live base
+#       are unrelated cross-asset macro trend names - left alone.
+# To roll back to exact V20: git checkout e036baa -- execution/execution_engine.py
+# (or restore from backup-v20.2-* created by Deploy-QuantGoldV20.2.ps1).
+
 
 def _v17_matrix_module():
     """Lazy import of the cleaned TV matrix (None when unavailable -
@@ -609,6 +642,14 @@ class QuantGoldExecutionEngine:
         # V15: deals where Capital.com refused a partial close (DELETE is
         # full-row only on hedging accounts) — do not retry every cycle.
         self._v15_partial_unsupported: Dict[str, float] = {}
+        # V20.2: repair of the V13 early-cut tracker. The V13 block used
+        # bare names _dl/_lu that were never defined anywhere (NameError
+        # swallowed by its except) - the -3.80/-6.20 cut NEVER fired live.
+        # These instance dicts are the trackers it should have used.
+        # (First proved live in V20.1, Dec 8 2026: 3 cuts at -5.16/-4.54/
+        # -4.03 pts instead of full SL.)
+        self._v202_cut_tracker: Dict[str, int] = {}
+        self._v202_cut_lockout: Dict[str, float] = {}
         self._last_signal_data: Optional[Dict[str, Any]] = None
         self._last_signal_ts: float = 0.0
 
@@ -5239,10 +5280,14 @@ class QuantGoldExecutionEngine:
                         _hard_cut = (pnl_pts <= -6.20)
                         if _opp_force or _hard_cut:
                             _cut_tag = "V13_HARD_SL_CAP" if _hard_cut else "V13_EARLY_INVALIDATION_CUT"
-                            _dl[dir_side] = int(_dl.get(dir_side, 0)) + 1
-                            _dl["SELL" if dir_side == "BUY" else "BUY"] = 0
-                            if _dl[dir_side] >= 2:
-                                _lu[dir_side] = time.time() + 1200.0
+                            # V20.2 REPAIR: _dl/_lu were never defined
+                            # anywhere (NameError -> this cut NEVER fired
+                            # live - every V20-era loser ran to full SL).
+                            _ct = self._v202_cut_tracker
+                            _ct[dir_side] = int(_ct.get(dir_side, 0)) + 1
+                            _ct["SELL" if dir_side == "BUY" else "BUY"] = 0
+                            if _ct[dir_side] >= 2:
+                                self._v202_cut_lockout[dir_side] = time.time() + 1200.0
                             logger.warning(f"[{_cut_tag}] Cutting wrong-way {dir_side} #{deal_id} @ ${curr_p:.2f} (Loss: {pnl_pts:+.2f} pts / ${upl:+.2f})")
                             _ec_eng = capital_engine.get_user_capital_engine(int(cid), is_demo=bool(is_demo))
                             if _ec_eng:
