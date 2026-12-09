@@ -58,7 +58,9 @@ try:
         mtf_alignment, arm_candidates,
         arm_block_reasons, v21_spread_ok, v21_macro_ok,
         confirm_release, V21PendingBook, deception_scan,
-        V21DeceptionLog)
+        V21DeceptionLog, arm_tolerance, v21_release_rr,
+        invalidated_level_entries, is_invalidated, V21ChoCHTracker,
+        V21_TP_MIN_R)
     _V21 = True
 except (ImportError, ValueError):
     try:
@@ -73,7 +75,9 @@ except (ImportError, ValueError):
             mtf_alignment, arm_candidates,
             arm_block_reasons, v21_spread_ok, v21_macro_ok,
             confirm_release, V21PendingBook, deception_scan,
-            V21DeceptionLog)
+            V21DeceptionLog, arm_tolerance, v21_release_rr,
+            invalidated_level_entries, is_invalidated, V21ChoCHTracker,
+            V21_TP_MIN_R)
         _V21 = True
     except (ImportError, ValueError):
         _V21 = None
@@ -411,8 +415,45 @@ V20_LOSS_HALT_COUNT = 2         # consecutive V19 losses that halt a user
 # size untouched, legacy path KEPT as fallback (NOT gated off —
 # Sinath has not chosen gate-off, and V21 armed zero before this
 # fix). NO win rate and NO profit are promised by V21.2 either.
+# V21.3 (Dec 9 2026) — "One Brain" (unified decision authority).
+# Live Dec 9: V21.2 armed + released for the FIRST time, but the
+# release CHASED $32 above the trigger (0.4R, SL $36 away) and the
+# SAME pending re-released 4x, and V16 armed a counter-trend SELL
+# while V21 armed BUY. V21.3 fixes the cooperation, not the
+# structure math: Rule 1 one decision authority (legacy/V16/V17 new
+# entries only in the V21 aligned direction); Rule 2 shared
+# invalidation (V21-invalidated levels bind ALL paths, 1 h TTL);
+# Rule 3 a flip needs the authority to have turned AND a recent M15
+# CHoCH in the new direction; Rule 4 release proximity (no chase
+# beyond the arm tolerance) + R:R >= 2.0 at the actual release price
+# + pending consumed on release; Rule 5 flip fix (10 min min hold,
+# guards apply to flips, invalidated target refused, 30 min flip
+# cooldown, R:R >= 1.5); Rule 6 R:R >= 2.0 at the actual entry price
+# on ALL new entries; Rule 7 no forced trades (implemented by Rules
+# 1+4); Rule 8 size floor 0.25 oz per layer when live avail > $10
+# (no new entries at <= $10). UNCHANGED: arm rules + A/B tiering +
+# TTLs, deception detection + dedupe, spread tiers + $3 cap, macro
+# filter (8.0), loss halt, 60 s cooldown, V13 early cut, mid-zone
+# block, TF SKIP, V17 internals, pyramid rules, partial-close
+# behaviour. V21_ENABLED = False still restores exact V20.2
+# behaviour (every V21.3 gate is inert when V21 is off). NO win rate
+# and NO profit are promised by V21.3 either.
 V21_ENABLED = True
 V21_CONF_NEUTRAL = 75.0   # dispatch neutral floor for structure releases (== V16/V17 release floor)
+
+# V21.3 (Dec 9 2026) — "One Brain" constants. Rule 8: the size floor
+# is the FINAL word on size — applied AFTER the NY x0.5 session
+# factor, per layer, when live avail > $10.00. Rule 5: a flip needs a
+# 10 min hold, a 30 min post-flip cooldown and R:R >= 1.5. Rule 6:
+# every new entry needs R:R >= 2.0 at the actual entry price (the
+# module's V21_TP_MIN_R). Rule 3: a flip needs a confirming M15 CHoCH
+# in the new direction within 1 h (V21_CHOCH_CONFIRM_MAX_AGE_SECONDS
+# in the module, via V21ChoCHTracker).
+V21_3_MIN_SIZE_OZ = 0.25
+V21_3_MIN_BALANCE_USD = 10.00
+V21_3_FLIP_MIN_HOLD_SECONDS = 600.0
+V21_3_FLIP_COOLDOWN_SECONDS = 1800.0
+V21_3_FLIP_MIN_R = 1.5
 
 
 def _v17_matrix_module():
@@ -679,6 +720,34 @@ def get_gold_position_tier_spec(active_trades_count: int) -> Dict[str, Any]:
         }
     }
     return specs.get(tier_index, specs[1])
+
+
+def apply_size_floor(size, live_avail):
+    """V21.3 Rule 8 — the size floor, the FINAL word on size.
+
+    final_size = max(0.25 oz, computed_size) when live_avail > $10.00.
+    Callers MUST apply this AFTER every multiplier (NY x0.5 session
+    factor, layer decay) — a 0.25 oz base halved to 0.12 oz by NY
+    hours comes back to 0.25 oz here. Returns (size, blocked): when
+    live_avail <= $10.00 the caller must refuse ALL new entries
+    (blocked=True, size 0.0); management of existing positions is
+    unaffected. A missing/unreadable live_avail (None) fails OPEN
+    (the floor still applies, no block) — the size block only fires
+    on a KNOWN balance <= $10.00. Applies to engine-opened entries
+    only; auto-adopted/manual positions are never resized here."""
+    try:
+        s = float(size or 0.0)
+    except Exception:
+        s = 0.0
+    try:
+        avail = float(live_avail) if live_avail is not None else None
+    except Exception:
+        avail = None
+    if avail is not None and avail <= V21_3_MIN_BALANCE_USD:
+        return (0.0, True)
+    if s < V21_3_MIN_SIZE_OZ:
+        s = V21_3_MIN_SIZE_OZ
+    return (round(s, 2), False)
 
 
 def calculate_capital_gold_lot_size(
@@ -1080,6 +1149,14 @@ class QuantGoldExecutionEngine:
             self._active_gold_tp3 = 0.0
             self._active_gold_scale_tier = 0
             self._active_gold_stage = "IDLE"
+            # V21.3 Rule 5a — the position clock dies with the
+            # position (the next cycle re-starts it from first-seen
+            # if a position is still open).
+            try:
+                self._v21_3_position_open_ts = None
+                self._v21_3_position_deal_id = None
+            except Exception:
+                pass
         elif direction:
             self._last_closed_trade_direction = direction
         if deal_id:
@@ -1595,6 +1672,19 @@ class QuantGoldExecutionEngine:
             if not ok:
                 logger.debug(f"V16 pending {direction} not released: {reason}")
                 continue
+            # V21.3 One Brain — Rules 1/2/6: the V16 release may open
+            # only when the authority agrees, the trigger is not on
+            # an invalidated level, and the R:R at the ACTUAL release
+            # price is >= 2.0. A vetoed pending stays armed (its TTL
+            # cancels it); only the del below consumes it.
+            try:
+                _v213 = self._v21_3_release_gate(direction, pending, current_price)
+            except Exception:
+                _v213 = (True, "")
+            if not _v213[0]:
+                self._v21_deduped("v16-veto:%s:%.2f" % (direction, float(pending.get("trigger", 0.0) or 0.0)),
+                                  _v213[1], level="warning")
+                continue
             try:
                 _ws = float((signal_data or {}).get("mtf_summary", {}).get("weighted_score", 0.0) or 0.0)
             except Exception:
@@ -2043,6 +2133,18 @@ class QuantGoldExecutionEngine:
             if not ok:
                 logger.debug(f"V17 pending {direction} not released: {reason}")
                 continue
+            # V21.3 One Brain — Rules 1/2/6, same as V16 above: the
+            # V17 release may open only when the authority agrees,
+            # the trigger is not invalidated, and the R:R at the
+            # actual release price is >= 2.0. Vetoed = stays armed.
+            try:
+                _v213 = self._v21_3_release_gate(direction, pending, current_price)
+            except Exception:
+                _v213 = (True, "")
+            if not _v213[0]:
+                self._v21_deduped("v17-veto:%s:%.2f" % (direction, float(pending.get("trigger", 0.0) or 0.0)),
+                                  _v213[1], level="warning")
+                continue
             try:
                 _ws = float((signal_data or {}).get("mtf_summary", {}).get("weighted_score", 0.0) or 0.0)
             except Exception:
@@ -2411,6 +2513,142 @@ class QuantGoldExecutionEngine:
             except Exception:
                 pass
 
+    def _v21_3_invalidated(self, direction, price):
+        """V21.3 Rule 2 — True when `price` sits within the ARM
+        tolerance of a V21-invalidated level FOR `direction`. Fails
+        OPEN (False) when the structure has not run yet or the data
+        is unreadable — invalidation is a veto, never a crash."""
+        try:
+            entries = getattr(self, "_v21_3_invalidated", None) or []
+            atr_m15 = float(getattr(self, "_v21_3_atr_m15", 0.0) or 0.0)
+        except Exception:
+            return False
+        try:
+            return bool(is_invalidated(direction, price, entries, atr_m15))
+        except Exception:
+            return False
+
+    def _v21_3_release_gate(self, direction, pending, current_price):
+        """V21.3 Rules 1/2/6 — the shared gate for V16/V17 pending
+        releases. Returns (ok, reason). Checks, in order:
+          (1) the One Brain authority agrees: allowed_direction is
+              set AND equals `direction` — skipped entirely when V21
+              is OFF (V20.2 behaviour is then exact);
+          (2) the trigger is not on a V21-invalidated level for this
+              direction (Rule 2; skipped when V21 is off);
+          (6) R:R at the ACTUAL release price >= 2.0 (V21_TP_MIN_R),
+              computed from the pending's own SL/TP — skipped when
+              the pending carries no readable SL/TP (fail-open on
+              missing data; V16/V17 pendings always carry them).
+        A veto is not an error — the caller keeps the pending armed."""
+        try:
+            d = str(direction or "").upper()
+            px = float(current_price or 0.0)
+        except Exception:
+            return (True, "")
+        if d not in ("BUY", "SELL") or px <= 0:
+            return (True, "")
+        # V21 off restores exact V20.2 behaviour — the One Brain
+        # gates (including the R:R gate) do not apply.
+        if not V21_ENABLED or _V21 is None:
+            return (True, "")
+        try:
+            allowed = getattr(self, "_v21_3_allowed_direction", None)
+        except Exception:
+            allowed = None
+        if allowed is None or str(allowed).upper() != d:
+            return (False, "[V21.3 DIRECTION VETO] %s release refused: allowed_direction is %s (V21 structure has not aligned %s)" % (
+                d, str(allowed), d))
+        try:
+            _tg = float((pending or {}).get("trigger", 0.0) or 0.0)
+        except Exception:
+            _tg = 0.0
+        if _tg > 0 and self._v21_3_invalidated(d, _tg):
+            return (False, "[V21.3 INVALIDATED LEVEL] %s release refused: trigger $%.2f sits on a V21-invalidated level" % (
+                d, _tg))
+        try:
+            _sl = float((pending or {}).get("sl", 0.0) or 0.0)
+            _tp = float((pending or {}).get("tp", 0.0) or 0.0)
+        except Exception:
+            _sl, _tp = 0.0, 0.0
+        if _sl > 0 and _tp > 0:
+            try:
+                _rr = v21_release_rr(d, px, _sl, _tp)
+            except Exception:
+                _rr = 0.0
+            if _rr < V21_TP_MIN_R:
+                return (False, "[V21.3 RR GATE] %s release refused: R:R %.2f at release price $%.2f < %.1f (SL $%.2f TP $%.2f)" % (
+                    d, _rr, px, V21_TP_MIN_R, _sl, _tp))
+        return (True, "")
+
+    def _v21_3_flip_gate(self, action, existing_dir, current_price, sl, tp):
+        """V21.3 Rules 3+5 — the single gate a reversal flip must
+        pass. Returns (ok, reason). Checks, in order:
+          (3) allowed_direction has TURNED to `action` (the One Brain
+              authority itself changed) AND a RECENT M15 CHoCH in
+              the new direction confirms it (V21ChoCHTracker, 1 h);
+          (5a) the open position is at least 10 min old;
+          (5d) no flip in the last 30 min (per user — this engine
+              instance tracks one user, so a single timestamp);
+          (5e) the flip entry has R:R >= 1.5 at the flip price.
+        Rule 5b (guards apply to flips) and 5c (invalidated target)
+        are enforced at the guard block / dispatch, not here. A
+        refused flip is NOT an error — the caller keeps managing the
+        existing position (V13 cut / SL / hold). When V21 is OFF the
+        gate is inert (V21_ENABLED=False restores exact V20.2
+        behaviour) — the old flip approval runs unchanged."""
+        # V21 off restores exact V20.2 behaviour.
+        if not V21_ENABLED or _V21 is None:
+            return (True, "V21 off — flip gate not applied")
+        try:
+            allowed = getattr(self, "_v21_3_allowed_direction", None)
+            if allowed is None:
+                return (False, "[V21.3 FLIP DIRECTION] no authority (allowed_direction None) — cannot prove the direction turned")
+            if str(allowed).upper() != str(action).upper():
+                return (False, "[V21.3 FLIP DIRECTION] allowed_direction is %s, not %s — the authority has not turned" % (
+                    str(allowed), str(action)))
+            if str(existing_dir or "").upper() == str(action).upper():
+                return (False, "[V21.3 FLIP DIRECTION] no flip needed: position is already %s" % str(action))
+            _trk = getattr(self, "_v21_3_choch_tracker", None)
+            if _trk is None:
+                return (False, "[V21.3 FLIP CHoCH] no M15 CHoCH tracker — cannot confirm a direction change")
+            try:
+                _conf = bool(_trk.confirmed(action))
+            except Exception:
+                _conf = False
+            if not _conf:
+                return (False, "[V21.3 FLIP CHoCH] no recent M15 CHoCH in %s (need one within 1 h) — a 5 s signal is not confirmation" % str(action))
+            _now = time.time()
+            try:
+                _opened = float(getattr(self, "_v21_3_position_open_ts", 0.0) or 0.0)
+            except Exception:
+                _opened = 0.0
+            if _opened <= 0:
+                return (False, "[V21.3 FLIP HOLD] position open time unknown — cannot prove a 10 min hold")
+            _age = _now - _opened
+            if _age < V21_3_FLIP_MIN_HOLD_SECONDS:
+                return (False, "[V21.3 FLIP HOLD] position age %.0fs < %.0fs (10 min) — too young to flip" % (
+                    _age, V21_3_FLIP_MIN_HOLD_SECONDS))
+            try:
+                _last_flip = float(getattr(self, "_v21_3_last_flip_ts", 0.0) or 0.0)
+            except Exception:
+                _last_flip = 0.0
+            if _last_flip > 0 and (_now - _last_flip) < V21_3_FLIP_COOLDOWN_SECONDS:
+                return (False, "[V21.3 FLIP COOLDOWN] last flip %.0fs ago (< %.0fs / 30 min)" % (
+                    _now - _last_flip, V21_3_FLIP_COOLDOWN_SECONDS))
+            try:
+                _rr = v21_release_rr(action, current_price, sl, tp)
+            except Exception:
+                _rr = 0.0
+            if _rr < V21_3_FLIP_MIN_R:
+                return (False, "[V21.3 FLIP RR] R:R %.2f at flip price $%.2f < %.1f (SL $%.2f TP $%.2f) — keep managing the existing position" % (
+                    _rr, float(current_price or 0.0), V21_3_FLIP_MIN_R,
+                    float(sl or 0.0), float(tp or 0.0)))
+            return (True, "flip confirmed: authority turned to %s, M15 CHoCH, age %.0fs, R:R %.2f" % (
+                str(action), _age, _rr))
+        except Exception as _e:
+            return (False, "[V21.3 FLIP GATE] gate error %s: %s" % (type(_e).__name__, _e))
+
     def _v21_fetch_candles(self):
         """Fetch REAL candles per TF (never synthetic, never
         fabricated). Returns ({tf: [candle dicts]}, {tf: reason})
@@ -2551,6 +2789,12 @@ class QuantGoldExecutionEngine:
             return False
         self._v21_states = states
         self._v21_candles = candles_by_tf
+        # V21.3 Rule 1 — ONE BRAIN: the aligned direction is the only
+        # direction new entries may take this cycle. None means the
+        # structure has no opinion — legacy/V16/V17 new entries are
+        # suppressed, not guessed. (Reset first: if the alignment
+        # computation below fails, there is no authority this cycle.)
+        self._v21_3_allowed_direction = None
         # MTF alignment table (information, logged every refresh).
         try:
             al = mtf_alignment(states)
@@ -2563,6 +2807,22 @@ class QuantGoldExecutionEngine:
                 str((states.get("W1") or {}).get("regime", "?")),
                 str(al.get("aligned")), ",".join(al.get("bull") or []),
                 ",".join(al.get("bear") or [])))
+            try:
+                _al_dir = str(al.get("aligned") or "")
+            except Exception:
+                _al_dir = ""
+            self._v21_3_allowed_direction = _al_dir if _al_dir in ("BUY", "SELL") else None
+        except Exception:
+            pass
+        # V21.3 Rule 3 — feed the CHoCH tracker (a flip needs a
+        # RECENT M15 CHoCH in the new direction, not a 5 s signal).
+        try:
+            _trk = getattr(self, "_v21_3_choch_tracker", None)
+            if _trk is None and _V21 is not None:
+                _trk = V21ChoCHTracker()
+                self._v21_3_choch_tracker = _trk
+            if _trk is not None:
+                _trk.observe(states, now=now)
         except Exception:
             pass
         # Deception scan: grabs + fake BOS invalidate levels; pools
@@ -2580,6 +2840,16 @@ class QuantGoldExecutionEngine:
         except Exception:
             dec = {"grabs": [], "fake_bos": [], "pools": [], "invalid_levels": []}
         invalid_levels = list(dec.get("invalid_levels") or [])
+        # V21.3 Rule 2 — SHARED INVALIDATION: directed invalidated
+        # levels (with 1 h TTL) + the M15 ATR for the tolerance
+        # check. Every new entry path consults these before opening.
+        try:
+            _atr15 = float((states.get("M15") or {}).get("atr", 0.0) or 0.0)
+            self._v21_3_invalidated = invalidated_level_entries(dec, now=now)
+            self._v21_3_atr_m15 = _atr15
+        except Exception:
+            self._v21_3_invalidated = []
+            self._v21_3_atr_m15 = 0.0
         try:
             _dec_log = getattr(self, "_v21_deception_log", None)
             if _dec_log is None and _V21 is not None:
@@ -2780,18 +3050,34 @@ class QuantGoldExecutionEngine:
                                   "[V21 COOLDOWN] %s release blocked: last %s release %.0fs ago (< %.0fs)" % (
                                       direction, direction, now - last_rel, V21_RELEASE_COOLDOWN_SECONDS))
                 continue
+            # V21.3 Rule 2 — the release trigger must not sit on a
+            # V21-invalidated level for this direction (a grabbed /
+            # faked level is never re-entered from any path). A
+            # vetoed pending stays armed; it expires on its own TTL.
             try:
-                ok, reason = confirm_release(pending, m1, price, float(spread or 0.0), atr_m1)
+                if self._v21_3_invalidated(direction, trigger):
+                    self._v21_deduped("rel-inv:%s:%.2f" % (direction, trigger),
+                                      "[V21.3 INVALIDATED LEVEL] %s trigger $%.2f not released: level invalidated by a liquidity grab / fake BOS" % (
+                                          direction, trigger))
+                    continue
+            except Exception:
+                pass
+            try:
+                ok, reason = confirm_release(pending, m1, price, float(spread or 0.0), atr_m1,
+                                             atr_m15=float(getattr(self, "_v21_3_atr_m15", 0.0) or 0.0),
+                                             sl=pending.get("sl"), tp=pending.get("tp"))
             except Exception as _e:
                 ok, reason = False, "confirm raised %s: %s" % (type(_e).__name__, _e)
             if not ok:
                 self._v21_deduped("rel-wait:%s:%.2f" % (direction, trigger),
                                   "[V21 RELEASE WAIT] %s @ $%.2f: %s" % (direction, trigger, reason))
                 continue
-            # RELEASED: remove from the book, record cooldown, build
-            # the release dict (same shape as V19/V16 releases).
+            # RELEASED: consume the pending (V21.3 Rule 4c — it can
+            # NEVER re-release; re-arm needs a fresh structure
+            # event), record cooldown, build the release dict (same
+            # shape as V19/V16 releases).
             try:
-                book.remove(pending)
+                book.consume(pending, now=now)
             except Exception:
                 pass
             try:
@@ -4086,6 +4372,26 @@ class QuantGoldExecutionEngine:
             active_gold_trades = self.get_active_gold_trades_list()
             has_existing = (len(active_gold_trades) > 0) or self.has_active_gold_trade()
             existing_dir = str(active_gold_trades[0].get("direction", "BUY")).upper() if active_gold_trades else (self._active_gold_direction or "BUY")
+            # V21.3 Rule 5a — track when the current position opened.
+            # The engine's trade dicts carry no open timestamp, so the
+            # first cycle that SEES a deal id starts its clock (a
+            # conservative lower bound for adopted / pre-restart
+            # positions). A new deal id resets the clock; no position
+            # clears it. The dispatch success branch stamps the exact
+            # open time for positions this engine opened.
+            try:
+                _cur_deal_213 = str((active_gold_trades[0].get("deal_id") or "") if active_gold_trades else "") or None
+            except Exception:
+                _cur_deal_213 = None
+            if has_existing:
+                _open_ts_213 = getattr(self, "_v21_3_position_open_ts", None)
+                _open_deal_213 = getattr(self, "_v21_3_position_deal_id", None)
+                if _open_ts_213 is None or (_cur_deal_213 is not None and _cur_deal_213 != _open_deal_213):
+                    self._v21_3_position_open_ts = now
+                    self._v21_3_position_deal_id = _cur_deal_213
+            elif getattr(self, "_v21_3_position_open_ts", None) is not None:
+                self._v21_3_position_open_ts = None
+                self._v21_3_position_deal_id = None
 
             # Step 1.9: Adaptive Post-Trade Cooldown Gate (Invariant 88)
             time_since_close = now - self._last_trade_closed_ts
@@ -4520,6 +4826,38 @@ class QuantGoldExecutionEngine:
             if action in ["BUY", "SELL"]:
                 is_reversal_flip = is_reversal_flip_trigger
                 is_pyramid = False
+                # V21.3 Rule 1 — ONE BRAIN: a legacy gated-signal entry
+                # may open only in the V21 aligned direction. A REAL
+                # flip (trigger + an open position to flip) is NOT
+                # vetoed here — it goes through the flip gate
+                # (Rule 3/5) below, which checks the same authority
+                # plus the CHoCH confirmation. A pyramid add-on (same
+                # direction as the open position) is management of an
+                # existing position, not a new entry — also not vetoed.
+                # V21/V16/V17 releases never reach this block. V19
+                # immediate + V15 post-news are already gated off in
+                # V21 mode. When V21 is off, the veto is inert.
+                if V21_ENABLED and _V21 is not None:
+                    # V21/V16/V17 releases are NOT vetoed here: V21
+                    # pendings ARE the authority, and V16/V17 releases
+                    # passed their own Rule 1 gate in
+                    # _v21_3_release_gate. (A release that flips an
+                    # existing position still goes through the flip
+                    # gate below, Rule 3/5.)
+                    _is_release_213 = (_v16_released is not None or _v19_immediate is not None or _v21_released is not None or _v17_released is not None)
+                    _is_real_flip_213 = bool(is_reversal_flip_trigger and has_existing)
+                    _is_pyr_213 = bool(has_existing and str(existing_dir or "").upper() == str(action).upper())
+                    if not _is_release_213 and not _is_real_flip_213 and not _is_pyr_213:
+                        try:
+                            _allowed = getattr(self, "_v21_3_allowed_direction", None)
+                        except Exception:
+                            _allowed = None
+                        if _allowed is None or str(_allowed).upper() != str(action).upper():
+                            self._v21_deduped("dir-veto:%s" % str(action),
+                                              "[V21.3 DIRECTION VETO] %s entry refused: allowed_direction is %s (V21 structure has not aligned %s)" % (
+                                                  str(action), str(_allowed), str(action)),
+                                              level="warning")
+                            return {"success": False, "reason": f"[V21.3 DIRECTION VETO] allowed_direction={_allowed}, action={action}"}
                 _m_sum_c = signal_data.get("math_summary", {})
                 _kv_c = float(_m_sum_c.get("kalman_velocity", 0.0) or 0.0)
                 _atr_c = float(signal_data.get("atr_15m", 6.5) or 6.5)
@@ -4557,6 +4895,35 @@ class QuantGoldExecutionEngine:
                             or (_flip_cd_ok and confidence >= 88.0 and _shock_ok)
                         )
                         if _allow_flip:
+                            # V21.3 Rules 3+5 — the flip gate: the
+                            # authority must have turned to `action`
+                            # AND a recent M15 CHoCH must confirm it,
+                            # the position must be >= 10 min old, no
+                            # flip in the last 30 min, and the flip
+                            # entry needs R:R >= 1.5 from the new
+                            # SL/TP1 (signal_data carries the SL/TP1
+                            # this order would place). A refused flip
+                            # is NOT an error — return to managing the
+                            # existing position (V13 cut / SL / hold).
+                            try:
+                                _sl_f = float(signal_data.get("sl", 0.0) or 0.0)
+                                _tp_f = float(signal_data.get("tp1", 0.0) or 0.0)
+                            except Exception:
+                                _sl_f, _tp_f = 0.0, 0.0
+                            try:
+                                _fg_ok, _fg_reason = self._v21_3_flip_gate(action, existing_dir, current_price, _sl_f, _tp_f)
+                            except Exception as _e_fg:
+                                _fg_ok, _fg_reason = False, "[V21.3 FLIP GATE] gate error %s: %s" % (type(_e_fg).__name__, _e_fg)
+                            if not _fg_ok:
+                                self._v21_deduped("flip-veto:%s" % str(action), _fg_reason, level="warning")
+                                return {
+                                    "status": "MANAGING_ACTIVE_TRADE",
+                                    "deal_id": self._active_gold_deal_id,
+                                    "stage": self._active_gold_stage,
+                                    "direction": self._active_gold_direction,
+                                    "entry_price": self._active_gold_entry_price,
+                                    "reason": _fg_reason
+                                }
                             is_reversal_flip = True
                             self._last_flip_exec_ts = now
                             logger.info(
@@ -4672,7 +5039,7 @@ class QuantGoldExecutionEngine:
                     _v18_pruned = []
                     try:
                         # Pillar 4: Auto-Prune Losing Setups (< 45% Win Rate)
-                        if eff_setup_type in _v18_pruned and not is_reversal_flip:
+                        if eff_setup_type in _v18_pruned:
                             return {"success": False, "reason": f"V18.0 Auto-Pruned Setup ({eff_setup_type})"}
 
                         # Pillar 1A: V15 Spread Tiers (replaces the hard $0.85 block).
@@ -4704,12 +5071,12 @@ class QuantGoldExecutionEngine:
                         if _df15_18 is not None and len(_df15_18) >= 6:
                             _c15_18 = _df15_18["close"].astype(float)
                             _wave3 = float(current_price) - float(_c15_18.iloc[-4])
-                            if action == "BUY" and _wave3 >= 6.50 and not is_reversal_flip:
+                            if action == "BUY" and _wave3 >= 6.50:
                                 if (time.time() - getattr(self, "_last_v13_m15_log", 0.0)) >= 30.0:
                                     self._last_v13_m15_log = time.time()
                                     logger.warning(f"🛡️ [V18.0 ANTI-TOP BUY] Blocked BUY @ ${current_price:.2f}: Already surged +{_wave3:.2f} pts in 3 M15 bars. Waiting for pullback!")
                                 return {"success": False, "reason": f"V18.0 Anti-Top Exhaustion (+{_wave3:.2f} pts)"}
-                            if action == "SELL" and _wave3 <= -6.50 and not is_reversal_flip:
+                            if action == "SELL" and _wave3 <= -6.50:
                                 if (time.time() - getattr(self, "_last_v13_m15_log", 0.0)) >= 30.0:
                                     self._last_v13_m15_log = time.time()
                                     logger.warning(f"🛡️ [V18.0 ANTI-BOTTOM SELL] Blocked SELL @ ${current_price:.2f}: Already dropped {_wave3:.2f} pts in 3 M15 bars. Waiting for retest!")
@@ -4754,7 +5121,7 @@ class QuantGoldExecutionEngine:
                                 elif action == "SELL" and float(current_price) < _lo6_15 and _body_ratio >= 0.62 and float(confidence) >= 80.0:
                                     _v17_true_breakout = True
                             # Block mid-range entries when M15 6-bar range is dead/choppy (< $3.50) and not breaking out
-                            if _rng6_15 < 3.50 and not _v17_true_breakout and not _v19_cat_surge and not is_reversal_flip:
+                            if _rng6_15 < 3.50 and not _v17_true_breakout and not _v19_cat_surge:
                                 if (time.time() - getattr(self, "_last_v13_m15_log", 0.0)) >= 30.0:
                                     self._last_v13_m15_log = time.time()
                                     logger.warning(f"🛡️ [V17.0 CHOP FILTER] Blocked mid-range {action} @ ${current_price:.2f} (M15 6-bar range ${_rng6_15:.2f} < $3.50)")
@@ -4764,7 +5131,7 @@ class QuantGoldExecutionEngine:
 
                     # [V16.0 VIP ZERO-LOCKOUT SYMMETRIC STRUCTURE & CONVICTION GUARD]
                     try:
-                        if float(confidence) < (74.0 if _v19_cat_surge else 78.0) and not is_reversal_flip:
+                        if float(confidence) < (74.0 if _v19_cat_surge else 78.0):
                             if (time.time() - getattr(self, "_last_v13_m15_log", 0.0)) >= 30.0:
                                 self._last_v13_m15_log = time.time()
                                 logger.warning(f"🛡️ [V16.0 CONVICTION GATE] Blocked {action} ({confidence:.1f}% < 78.0%) @ ${current_price:.2f}")
@@ -4824,6 +5191,34 @@ class QuantGoldExecutionEngine:
                     except Exception as _e16:
                         logger.debug(f"V16.0 structure note: {_e16}")
 
+                    # V21.3 Rule 6 — R:R >= 2.0 at the ACTUAL entry
+                    # price (signal_data SL/TP1 are what this order
+                    # would place). A legacy entry whose reward does
+                    # not cover twice its risk is refused, exactly as
+                    # a V21/V16/V17 release is. V21/V16/V17 releases
+                    # are exempt here — their own release gates already
+                    # checked the same numbers (re-gating could waste
+                    # a consumed V21 pending). When V21 is off, the
+                    # gate is inert.
+                    if V21_ENABLED and _V21 is not None and _v16_released is None and _v19_immediate is None and _v21_released is None and _v17_released is None:
+                        try:
+                            _sl6 = float(signal_data.get("sl", 0.0) or 0.0)
+                            _tp6 = float(signal_data.get("tp1", 0.0) or 0.0)
+                        except Exception:
+                            _sl6, _tp6 = 0.0, 0.0
+                        if _sl6 > 0 and _tp6 > 0:
+                            try:
+                                _rr6 = v21_release_rr(action, current_price, _sl6, _tp6)
+                            except Exception:
+                                _rr6 = 0.0
+                            if _rr6 < V21_TP_MIN_R:
+                                self._v21_deduped("rr-veto:%s" % str(action),
+                                                  "[V21.3 RR GATE] %s entry refused: R:R %.2f at $%.2f < %.1f (SL $%.2f TP1 $%.2f)" % (
+                                                      str(action), _rr6, float(current_price or 0.0),
+                                                      V21_TP_MIN_R, _sl6, _tp6),
+                                                  level="warning")
+                                return {"success": False, "reason": f"[V21.3 RR GATE] R:R {_rr6:.2f} < 2.0"}
+
                     # [V13.0 MTF SWING HIGH/LOW GUARD: M5 -> M15/M30/H1/D1]
                     try:
                         _tfs_check = ["M15", "M30", "H1", "D1"]
@@ -4863,6 +5258,26 @@ class QuantGoldExecutionEngine:
                                     return {"success": False, "reason": f"V13 Near {_tf_n} Swing High (${_s_high:.2f})"}
                     except Exception as _e_v13_g:
                         logger.debug(f"V13 MTF Guard note: {_e_v13_g}")
+
+                # V21.3 Rule 2 — SHARED INVALIDATION (and Rule 5c for
+                # flips): no LEGACY or FLIP entry may open on a
+                # V21-invalidated level for its direction. V21/V16/
+                # V17 releases are exempt here — they checked the
+                # trigger at release time (re-checking the entry price
+                # could waste a consumed V21 pending). When V21 is
+                # off, the check is inert.
+                if V21_ENABLED and _V21 is not None and _v16_released is None and _v19_immediate is None and _v21_released is None and _v17_released is None:
+                    try:
+                        _inv_e = self._v21_3_invalidated(action, current_price)
+                    except Exception:
+                        _inv_e = False
+                    if _inv_e:
+                        _kind_213 = "flip" if is_reversal_flip else "entry"
+                        self._v21_deduped("entry-inv:%s" % str(action),
+                                          "[V21.3 INVALIDATED LEVEL] %s %s refused: price $%.2f sits on a V21-invalidated level" % (
+                                              str(action), _kind_213, float(current_price or 0.0)),
+                                          level="warning")
+                        return {"success": False, "reason": "[V21.3 INVALIDATED LEVEL] entry price invalidated"}
 
                 fleet_res = await self.dispatch_gold_signal_to_fleet(
                     action=action,
@@ -5296,6 +5711,35 @@ class QuantGoldExecutionEngine:
                             lot_size = max(0.01, round(float(lot_size) * 0.5, 2))
                     except Exception:
                         pass
+                    # V21.3 Rule 8 — SIZE FLOOR (0.25 oz) + SIZE BLOCK.
+                    # The floor is the FINAL word on size, applied
+                    # AFTER the NY x0.5 session factor and the layer
+                    # decay above (a 0.25 oz base halved to 0.12 oz by
+                    # NY hours comes back to 0.25 oz here, per layer).
+                    # When live avail <= $10.00, NO new entries at all
+                    # (management of existing positions is unaffected
+                    # — this block only runs for a new order).
+                    # Engine-opened entries only; the auto-adopted /
+                    # manual path never reaches here. A missing /
+                    # unreadable live_avail fails OPEN (floor applies,
+                    # no block) — the block fires only on a KNOWN
+                    # balance <= $10.00.
+                    try:
+                        _avail_213 = float(live_avail) if ('live_avail' in locals() and live_avail is not None) else None
+                    except Exception:
+                        _avail_213 = None
+                    try:
+                        _lot_213, _blocked_213 = apply_size_floor(lot_size, _avail_213)
+                    except Exception:
+                        _lot_213, _blocked_213 = lot_size, False
+                    if _blocked_213:
+                        logger.warning("[V21.3 SIZE BLOCK] user %s: balance <= $10.00 (avail $%.2f) — no new entries" % (
+                            cid, float(_avail_213 or 0.0)))
+                        return {"chat_id": cid, "success": False, "reason": "[V21.3 SIZE BLOCK] balance <= $10 — no new entries"}
+                    if _lot_213 != lot_size:
+                        logger.info("[V21.3 SIZE FLOOR] user %s: size %.2f oz -> %.2f oz (floor 0.25 oz)" % (
+                            cid, float(lot_size or 0.0), float(_lot_213 or 0.0)))
+                        lot_size = _lot_213
                     order_res = await asyncio.to_thread(
                         u_eng.execute_smart_tradfi_order,
                         epic="GOLD",
@@ -5328,6 +5772,18 @@ class QuantGoldExecutionEngine:
                         self._active_gold_tp2 = tp2
                         self._active_gold_tp3 = tp3
                         self._active_gold_stage = "ACTIVE"
+                        # V21.3 Rule 5a/5d — stamp the exact open time
+                        # of the position this engine opened (the
+                        # cycle's first-seen clock is only a lower
+                        # bound) and, for a flip, the flip time for
+                        # the 30 min post-flip cooldown.
+                        try:
+                            self._v21_3_position_open_ts = time.time()
+                            self._v21_3_position_deal_id = str(deal_id)
+                            if _u_is_reversal_flip:
+                                self._v21_3_last_flip_ts = time.time()
+                        except Exception:
+                            pass
 
                         tier_spec = get_gold_position_tier_spec(len(open_gold_trades))
                         tranche_label = tier_spec["label"] if is_pyramid else ("REVERSAL_FLIP" if _u_is_reversal_flip else "POS1_M5_M15_POLE_SCALP")
@@ -5443,6 +5899,16 @@ class QuantGoldExecutionEngine:
                 b_info = u_eng.get_account_balance() if u_eng else {}
                 u_budget = float(b_info.get("balance", 50.0) or 50.0)
                 size = calculate_capital_gold_lot_size(budget=u_budget, current_price=curr_p, confidence=75.0)
+                # V21.3 Rule 8 — the size floor applies to the
+                # engine-computed size here too (the explicit-size
+                # branch below already floors at 0.25). The SIZE
+                # BLOCK does NOT apply to a manual 1-tap order the
+                # user explicitly requested; only the floor does.
+                try:
+                    _avail_213 = float(b_info.get("available", u_budget) or u_budget)
+                    size, _ = apply_size_floor(size, _avail_213)
+                except Exception:
+                    pass
             else:
                 size = max(0.25, float(size or 0.5))
 

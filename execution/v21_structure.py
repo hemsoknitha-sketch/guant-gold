@@ -95,6 +95,34 @@ V21.2 (Dec 9 2026) — arm fix + A/B tiering ("Super Smart"):
   NO win rate and NO profit are promised by V21.2 either — the arm
   fix must produce arms that trade WITH structure edge, not just
   more arms. Measured on the first 20-30 live V21.2 trades.
+
+V21.3 (Dec 9 2026) — "One Brain" (unified decision authority):
+  Live Dec 9, V21.2 armed + released for the FIRST time (07:45:29
+  BUY RANGE_LOW $3736.24 tier B; 07:49:08 released @ $3768.65) — but
+  the release CHASED $32 above the trigger (0.4R, SL $36 away) and
+  the SAME pending re-released 4x (07:49-07:52, 0.4R -> 0.3R), and
+  V16 armed a counter-trend SELL while V21 armed BUY. V21.3 fixes
+  the cooperation, not the structure math:
+  - Rule 1: one decision authority — legacy / V16 / V17 new entries
+    only when their direction == the V21 aligned direction.
+  - Rule 2: shared invalidation — V21-invalidated levels bind ALL
+    paths (directed entries, 1 h TTL).
+  - Rule 3: a flip needs the authority to have turned AND a recent
+    M15 CHoCH in the new direction (V21ChoCHTracker).
+  - Rule 4: release proximity (no chase beyond the arm tolerance),
+    R:R >= 2.0 at the ACTUAL release price, pending consumed on
+    release (no re-release until its TTL expires).
+  - Rule 5: flip fix — 10 min min hold, guards apply to flips,
+    invalidated target refused, 30 min flip cooldown, R:R >= 1.5.
+  - Rule 6: R:R >= 2.0 at the actual entry price on ALL new entries.
+  - Rule 7: no forced trades (implemented by Rules 1+4).
+  - Rule 8: size floor 0.25 oz per layer when live avail > $10
+    (engine-side; see execution_engine.apply_size_floor).
+  UNCHANGED: arm rules + A/B tiering + TTLs, deception detection +
+  dedupe, spread tiers + $3 cap, macro filter (8.0), loss halt,
+  60 s cooldown, V13 early cut, mid-zone block, TF SKIP, V17
+  internals, pyramid rules, partial-close behaviour. NO win rate
+  and NO profit are promised by V21.3 either.
 """
 
 import logging
@@ -222,6 +250,11 @@ V21_SL_MIN = 4.00
 V21_SL_MAX = 9.00
 V21_SL_BUFFER_ATR = 0.30
 V21_TP_MIN_R = 2.00
+
+# V21.3 (Dec 9 2026) — "One Brain" constants. A confirming M15 CHoCH
+# stays valid for 1 h (same TTL as the deception-log dedupe); the
+# release R:R gate reuses V21_TP_MIN_R (2.0) above.
+V21_CHOCH_CONFIRM_MAX_AGE_SECONDS = 3600.0
 
 # Structure refresh throttle (seconds) — the broker candle cache is
 # 30 s, so refreshing faster would only re-read the same bars.
@@ -1309,17 +1342,57 @@ def count_level_crosses(m1_closed, trigger, lookback=V21_WHIPSAW_LOOKBACK):
     return crosses
 
 
-def confirm_release(pending, m1_closed, current_price, spread, atr_m1):
+def v21_release_rr(direction, entry, sl, tp):
+    """R:R of a trade at the ACTUAL entry price (V21.3, Rules 4b/5e/6).
+
+    BUY: (tp - entry) / (entry - sl). SELL is the mirror. Returns
+    0.0 when the numbers are unreadable or the risk/reward is <= 0
+    (a 0.0 R:R fails every gate it is fed into). Callers that cannot
+    read SL/TP must skip the gate (fail-open on missing data, the
+    codebase convention for legacy signals); the V21/V16/V17 release
+    paths always carry real SL/TP and enforce the gate."""
+    try:
+        d = str(direction or "").upper()
+        e = float(entry or 0.0)
+        s = float(sl or 0.0)
+        t = float(tp or 0.0)
+    except Exception:
+        return 0.0
+    if d == "BUY":
+        risk = e - s
+        reward = t - e
+    elif d == "SELL":
+        risk = s - e
+        reward = e - t
+    else:
+        return 0.0
+    if risk <= 0 or reward <= 0:
+        return 0.0
+    try:
+        return round(reward / risk, 2)
+    except Exception:
+        return 0.0
+
+
+def confirm_release(pending, m1_closed, current_price, spread, atr_m1,
+                    atr_m15=None, sl=None, tp=None):
     """Release gating, verified at RELEASE time (never at arm time).
     Requires ALL of:
       (1) spread <= $3.00 hard cap;
       (2) the live price has touched the trigger;
+      (2b) V21.3 PROXIMITY: |price - trigger| <= arm tolerance
+          (max($2.00, 0.50 x ATR_M15)) — a pending NEVER chases a
+          level $30 away (Dec 9 live: trigger $3736.24 released at
+          $3768.65, 0.4R). Only enforced when atr_m15 is passed;
+          callers that omit it get exact V21/V21.1/V21.2 behaviour.
       (3) the last CLOSED M1 candle closed BEYOND the trigger in the
           trade direction (BUY: close >= trigger and close > open;
           SELL: close <= trigger and close < open);
       (4) that candle is strong: body >= 0.6 ATR (M1);
       (5) no whipsaw: fewer than 2 level crosses in the last 10
           closed M1 candles.
+      (6) V21.3 R:R GATE: R:R at the ACTUAL release price >= 2.0
+          (V21_TP_MIN_R). Only enforced when sl AND tp are passed.
     Returns (ok, reason). Every failure names its reason — a pending
     that never releases must always say why (the V16 failure mode)."""
     if not isinstance(pending, dict):
@@ -1339,6 +1412,20 @@ def confirm_release(pending, m1_closed, current_price, spread, atr_m1):
         return (False, "price $%.2f has not touched BUY trigger $%.2f" % (price, trigger))
     if direction == "SELL" and price > trigger:
         return (False, "price $%.2f has not touched SELL trigger $%.2f" % (price, trigger))
+
+    # V21.3 (2b) PROXIMITY: the release price must sit within the arm
+    # tolerance of the trigger — a pending that armed at a range-low
+    # level must WAIT for the retest, never chase $30 above it. The
+    # pending stays armed until TTL expiry; it is NOT removed here.
+    if atr_m15 is not None:
+        try:
+            _tol = arm_tolerance(atr_m15)
+            _dist = abs(price - trigger)
+        except Exception:
+            _tol, _dist = 0.0, 0.0
+        if _dist > _tol:
+            return (False, "[V21.3 PROXIMITY WAIT] price $%.2f is $%.2f from trigger $%.2f (> arm tolerance $%.2f) — pending stays armed, never chases" % (
+                price, _dist, trigger, _tol))
     closed = closed_candles(m1_closed) if isinstance(m1_closed, list) else []
     if not closed:
         return (False, "no closed M1 candle yet")
@@ -1360,6 +1447,15 @@ def confirm_release(pending, m1_closed, current_price, spread, atr_m1):
     if crosses >= V21_WHIPSAW_MAX_CROSSES:
         return (False, "whipsaw: level crossed %d times in last %d M1 candles" % (
             crosses, V21_WHIPSAW_LOOKBACK))
+    # V21.3 (6) R:R GATE at the actual release price. The SL/TP were
+    # set at arm time (from the trigger); the ENTRY is the live price,
+    # so the R:R at release can be far worse than at the trigger
+    # (Dec 9 live: 12R at the trigger, 0.4R at the release price).
+    if sl is not None and tp is not None:
+        _rr = v21_release_rr(direction, price, sl, tp)
+        if _rr < V21_TP_MIN_R:
+            return (False, "[V21.3 RR GATE] R:R %.2f at release price $%.2f < %.1f (SL $%.2f TP $%.2f)" % (
+                _rr, price, V21_TP_MIN_R, float(sl or 0.0), float(tp or 0.0)))
     return (True, "touch + M1 closed close beyond + strong candle + no whipsaw")
 
 
@@ -1377,6 +1473,9 @@ class V21PendingBook:
     def __init__(self, log=None):
         self._store = {}
         self._log = log if callable(log) else (lambda level, msg: None)
+        # V21.3 Rule 4c — consumed (direction, trigger) -> expiry ts.
+        # A released pending cannot re-arm until its own TTL expires.
+        self._consumed = {}
 
     def _emit(self, level, msg):
         try:
@@ -1399,6 +1498,26 @@ class V21PendingBook:
         except Exception:
             return None
         if direction not in ("BUY", "SELL") or trigger <= 0:
+            return None
+        # V21.3 Rule 4c — a consumed (direction, trigger) cannot re-arm
+        # until its TTL expires (the Dec 9 live release fired 4x on
+        # the same trigger because the pending was never consumed).
+        # The candidate's armed_ts is the current cycle time (set by
+        # arm_candidates); fall back to the wall clock when absent.
+        try:
+            _now = float(pending.get("armed_ts", 0.0) or 0.0)
+        except Exception:
+            _now = 0.0
+        if _now <= 0:
+            try:
+                _now = float(time.time())
+            except Exception:
+                _now = 0.0
+        for _ck in [k for k, _exp in self._consumed.items() if _now >= _exp]:
+            del self._consumed[_ck]
+        if self.is_consumed(direction, trigger, now=_now):
+            self._emit("info", "[V21.3 CONSUMED] %s @ $%.2f refused: released already, re-arm blocked until TTL expires" % (
+                direction, trigger))
             return None
         for p in list(self._store.values()):
             if str(p.get("direction")) == direction and abs(float(p.get("trigger", 0.0) or 0.0) - trigger) <= 0.50:
@@ -1427,6 +1546,9 @@ class V21PendingBook:
         expired list; each expiry is logged with its age."""
         ts = float(now if now is not None else time.time())
         expired = []
+        # V21.3 Rule 4c — prune consumed records past their TTL.
+        for _ck in [k for k, _exp in self._consumed.items() if ts >= _exp]:
+            del self._consumed[_ck]
         for key in list(self._store.keys()):
             p = self._store.get(key)
             if not isinstance(p, dict):
@@ -1454,6 +1576,49 @@ class V21PendingBook:
         if key in self._store:
             del self._store[key]
             return True
+        return False
+
+    def consume(self, pending, now=None):
+        """V21.3 Rule 4c: remove a RELEASED pending AND record it as
+        consumed (direction, trigger) until its own TTL expires, so
+        the same level cannot re-arm and re-release in the next
+        cycle. Returns True when a pending was consumed."""
+        try:
+            direction = str(pending.get("direction", "")).upper()
+            trigger = float(pending.get("trigger", 0.0) or 0.0)
+            ttl = float(pending.get("ttl_seconds", 0.0) or 0.0)
+        except Exception:
+            return False
+        if direction not in ("BUY", "SELL") or trigger <= 0:
+            return False
+        removed = self.remove(pending)
+        if not removed:
+            return False
+        ts = float(now if now is not None else time.time())
+        if ttl <= 0:
+            ttl = 3600.0
+        key = "%s:%.2f" % (direction, trigger)
+        self._consumed[key] = ts + ttl
+        self._emit("info", "[V21.3 CONSUMED] %s @ $%.2f released; re-arm blocked for %.0fs" % (
+            direction, trigger, ttl))
+        return True
+
+    def is_consumed(self, direction, trigger, now=None):
+        """True when (direction, trigger) is still inside its consumed
+        window (within $0.50, the same tolerance as the arm dedupe)."""
+        try:
+            d = str(direction or "").upper()
+            t = float(trigger or 0.0)
+        except Exception:
+            return False
+        ts = float(now if now is not None else time.time())
+        for _ck, _exp in self._consumed.items():
+            try:
+                _cd, _ct = _ck.split(":")
+                if _cd == d and abs(float(_ct) - t) <= 0.50 and ts < _exp:
+                    return True
+            except Exception:
+                continue
         return False
 
 
@@ -1736,3 +1901,188 @@ class V21DeceptionLog:
                   "[V21 LIQ POOL] %s %s liquidity $%.2f (x%d equal extremes) — expect a grab before the real move" % (
                       str(p.get("tf", "?")), str(p.get("kind", "?")), lvl, cnt))
         return (lines, summary)
+
+
+# ---------------------------------------------------------------------------
+# V21.3 — shared invalidation (Rule 2) + CHoCH confirmation (Rule 3)
+# ---------------------------------------------------------------------------
+
+def invalidated_level_entries(dec, now=None):
+    """Direction-tagged invalidated levels from a deception_scan
+    result (V21.3 Rule 2). Returns [(direction, level, expires_ts)]:
+      - a liquidity grab at a swing HIGH (BSL — buy-side stops swept
+        above the high, close back inside) invalidates BUY entries
+        near that level: the upward break was the fake one.
+      - a grab at a swing LOW (SSL) invalidates SELL entries.
+      - a fake BOS invalidates the direction of the faked break
+        (the event carries its own "direction").
+    The price-only `invalid_levels` list from deception_scan is
+    unchanged (the arm step still uses it). This is the DIRECTED
+    form the engine needs so a BUY may still trade near a level
+    that only invalidated SELL, and vice versa. Entries expire
+    after V21_DECEPTION_LOG_TTL_SECONDS (1 h, same as the deception
+    dedupe). Safe on None / bad input — returns []."""
+    try:
+        ts = float(now if now is not None else time.time())
+    except Exception:
+        ts = 0.0
+    try:
+        ttl = float(V21_DECEPTION_LOG_TTL_SECONDS or 3600.0)
+    except Exception:
+        ttl = 3600.0
+    if ttl <= 0:
+        ttl = 3600.0
+    out = []
+    if not isinstance(dec, dict):
+        return out
+    for g in (dec.get("grabs") or []):
+        if not isinstance(g, dict):
+            continue
+        try:
+            lvl = float(g.get("level", 0.0) or 0.0)
+        except Exception:
+            continue
+        if lvl <= 0:
+            continue
+        kind = str(g.get("kind", "") or "").upper()
+        if kind == "BSL":
+            out.append(("BUY", lvl, ts + ttl))
+        elif kind == "SSL":
+            out.append(("SELL", lvl, ts + ttl))
+    for f in (dec.get("fake_bos") or []):
+        if not isinstance(f, dict):
+            continue
+        try:
+            lvl = float(f.get("level", 0.0) or 0.0)
+        except Exception:
+            continue
+        if lvl <= 0:
+            continue
+        d = str(f.get("direction", "") or "").upper()
+        if d in ("BUY", "SELL"):
+            out.append((d, lvl, ts + ttl))
+    return out
+
+
+def is_invalidated(direction, price, entries, atr_m15, now=None):
+    """True when `price` sits within the ARM tolerance of a
+    V21-invalidated level FOR THAT DIRECTION (V21.3 Rule 2).
+    The tolerance is the arm tolerance — max($2.00, 0.50 x ATR_M15)
+    — so an entry "on" an invalidated level is refused with the same
+    width the arm step uses. Expired entries (TTL 1 h) are ignored.
+    Any unreadable input fails OPEN (returns False) — invalidation
+    is a veto, never a crash; the engine logs the refusal when this
+    returns True."""
+    try:
+        d = str(direction or "").upper()
+        p = float(price or 0.0)
+        tol = arm_tolerance(atr_m15)
+    except Exception:
+        return False
+    if d not in ("BUY", "SELL") or p <= 0:
+        return False
+    try:
+        ts = float(now if now is not None else time.time())
+    except Exception:
+        ts = 0.0
+    if not entries:
+        return False
+    try:
+        for _ent in entries:
+            if not isinstance(_ent, (tuple, list)) or len(_ent) < 3:
+                continue
+            try:
+                _d, _lvl, _exp = str(_ent[0]).upper(), float(_ent[1]), float(_ent[2])
+            except Exception:
+                continue
+            if _d != d or _lvl <= 0:
+                continue
+            if _exp > 0 and ts > _exp:
+                continue
+            if abs(_lvl - p) <= tol:
+                return True
+    except Exception:
+        return False
+    return False
+
+
+class V21ChoCHTracker:
+    """Last-CHoCH-per-direction tracker (V21.3 Rule 3).
+
+    `structure_state` already returns the most recent BOS/CHoCH
+    events, but WITHOUT timestamps, so the engine cannot tell a
+    fresh M15 CHoCH from one that happened hours ago. This class
+    watches each cycle's states dict and remembers when each
+    direction last saw a CHoCH (keyed by (tf, direction, level, idx)
+    so the same event is not re-stamped every cycle). A flip into a
+    new direction is allowed only while the tracker's
+    `confirmed(direction, max_age_seconds, now)` is True for an M15
+    CHoCH — a 5-second signal alone is never confirmation.
+
+    The tracker never raises and never mutates the states dict."""
+
+    def __init__(self, tf="M15", max_age_seconds=V21_CHOCH_CONFIRM_MAX_AGE_SECONDS):
+        self._tf = str(tf or "M15")
+        self._max_age = float(max_age_seconds or 3600.0)
+        if self._max_age <= 0:
+            self._max_age = 3600.0
+        self._seen = {}    # (direction, level, idx) -> ts
+        self._last = {}    # direction -> ts of most recent CHoCH
+
+    def observe(self, states, now=None):
+        """Feed one cycle's states dict. Records the M15 last_choch
+        event when it is a NEW event (new idx/level for that
+        direction); re-observing the same event does not move the
+        timestamp."""
+        try:
+            ts = float(now if now is not None else time.time())
+        except Exception:
+            return
+        if not isinstance(states, dict):
+            return
+        st = states.get(self._tf) or {}
+        if not isinstance(st, dict):
+            return
+        ev = st.get("last_choch") or {}
+        if not isinstance(ev, dict) or not ev:
+            return
+        try:
+            d = str(ev.get("direction", "") or "").upper()
+            lvl = float(ev.get("level", 0.0) or 0.0)
+            idx = int(ev.get("idx", -1))
+        except Exception:
+            return
+        if d not in ("BUY", "SELL") or lvl <= 0 or idx < 0:
+            return
+        key = (d, round(lvl, 2), idx)
+        if key in self._seen:
+            return
+        self._seen[key] = ts
+        self._last[d] = ts
+
+    def confirmed(self, direction, max_age_seconds=None, now=None):
+        """True when a CHoCH in `direction` was observed within
+        `max_age_seconds` (default: the tracker max age, 1 h)."""
+        try:
+            d = str(direction or "").upper()
+            ts = float(now if now is not None else time.time())
+            age = float(max_age_seconds if max_age_seconds is not None
+                        else self._max_age)
+        except Exception:
+            return False
+        if d not in ("BUY", "SELL") or age <= 0:
+            return False
+        last = self._last.get(d)
+        if last is None:
+            return False
+        try:
+            return 0.0 <= (ts - float(last)) <= age
+        except Exception:
+            return False
+
+    def last_ts(self, direction):
+        """Timestamp of the most recent CHoCH in `direction`, or None."""
+        try:
+            return self._last.get(str(direction or "").upper())
+        except Exception:
+            return None
