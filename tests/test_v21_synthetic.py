@@ -144,8 +144,11 @@ def up_states():
     for k in ("last_bos", "last_choch"):
         ev = s5.get(k)
         if ev:
+            # V21.2: the engine annotates "strong" at the ARM threshold
+            # (V21_ARM_BODY_ATR, 0.4); the 0.6 value is the RELEASE
+            # threshold now (V21_STRONG_BODY_ATR, confirm_release).
             ev["strong"] = (v.candle_force(closed5[ev["idx"]], s5["atr"])["body_atr"]
-                            >= v.V21_STRONG_BODY_ATR)
+                            >= v.V21_ARM_BODY_ATR)
     return s15, s5
 
 
@@ -162,8 +165,9 @@ def dn_states():
     for k in ("last_bos", "last_choch"):
         ev = s5.get(k)
         if ev:
+            # V21.2: same as up_states — "strong" is the ARM threshold.
             ev["strong"] = (v.candle_force(closed5[ev["idx"]], s5["atr"])["body_atr"]
-                            >= v.V21_STRONG_BODY_ATR)
+                            >= v.V21_ARM_BODY_ATR)
     return s15, s5
 
 
@@ -541,7 +545,7 @@ check("M15 downtrend + M5 BUY event arms NOTHING (rule 1 + rule 2 both fail)",
 _weak5 = dict(_s5)
 _weak5["last_bos"] = dict(_s5["last_bos"])
 _weak5["last_bos"]["strong"] = False
-check("a weak M5 break candle arms NOTHING (rule 3: body < 0.6 ATR)",
+check("a weak M5 break candle arms NOTHING (rule 3: body < 0.4 ATR)",
       v.arm_candidates({"M15": _s15, "M5": _weak5}, 3799.0, _s15["atr"]) == [])
 _noev5 = dict(_s5)
 _noev5["last_bos"] = None

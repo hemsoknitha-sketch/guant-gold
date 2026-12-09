@@ -68,6 +68,33 @@ V21.1 (Dec 8 2026) — log flood + stale levels, TRADING UNCHANGED:
     ~30 bars per call and the wrapper has no from/to pagination,
     so W1 (>= 140 D1 bars) and MN (>= 600 D1 bars) cannot be built
     safely here. Effective V21 range is M1..D1; W1/MN stay SKIPPED.
+
+V21.2 (Dec 9 2026) — arm fix + A/B tiering ("Super Smart"):
+  Live Dec 8-9, V21.1 armed ZERO pendings in ~18.5 h (817
+  [V21 NO ARM] lines): 408 "no level within tolerance of the M5
+  event" + 339 "M5 break candle weak (body < 0.6 ATR)" + 70
+  "M15 RANGE mid-zone". V21.2 fixes the two big blockers:
+  - Rule 2 keys off the M5 event OF THE CANDIDATE'S DIRECTION
+    (most recent BOS/CHoCH in that direction), not one global
+    last event. V21 armed nothing whenever the single last event
+    ran counter to the M15 regime — a direction conflict the old
+    log label hid as a "missing level".
+  - The level/event match tolerance is the ARM tolerance
+    (max($2.00, 0.50 x ATR_M15)), double the V21 S/R tolerance.
+  - The ARM displacement threshold is 0.4 ATR (was 0.6). The
+    RELEASE confirmation still needs 0.6 ATR on the M1 candle.
+  - A/B tiering: A = BOS retest + on-level M5 BOS/CHoCH + M15
+    trend aligned; B = OB / FVG / range-edge retest without the
+    on-level BOS event. A ranks before nearer B when choosing the
+    max 4 pendings; B TTL is 2/3 of A (micro 600 s, inter 2400 s,
+    macro 9600 s). Release gates are IDENTICAL for A and B.
+  UNCHANGED: deception invalidation, spread tiers + $3 cap, macro
+  filter, loss halt, cooldown, V13 early cut, no-signal invariant,
+  M15 RANGE mid-zone (no arm), V19 immediate + V15 post-news gated
+  off in V21 mode, legacy path kept as fallback, size untouched.
+  NO win rate and NO profit are promised by V21.2 either — the arm
+  fix must produce arms that trade WITH structure edge, not just
+  more arms. Measured on the first 20-30 live V21.2 trades.
 """
 
 import logging
@@ -127,6 +154,21 @@ V21_STRONG_BODY_ATR = 0.6   # displacement / confirmation candle
 V21_WEAK_BODY_ATR = 0.3     # below this a break close is "weak" (fake BOS)
 V21_OB_MIN_DISP_ATR = 2.0   # order block needs >= 2.0 ATR displacement
 
+# V21.2 (Dec 9 2026) — arm thresholds. The ARM displacement
+# threshold is 0.4 ATR (the breaking candle that ARMS a pending);
+# the RELEASE confirmation threshold stays 0.6 ATR
+# (V21_STRONG_BODY_ATR, used by confirm_release for the M1 candle).
+# A pending arms more easily, but still only RELEASES on a strong
+# M1 close beyond the trigger. Live Dec 8-9: 339/817 NO ARM cycles
+# were "M5 break candle weak (body < 0.6 ATR)".
+V21_ARM_BODY_ATR = 0.4      # arm displacement threshold (was 0.6 in V21)
+# V21.2 arm level/event match tolerance: max($2.00, 0.50 x ATR_M15) —
+# DOUBLE the V21 S/R tolerance (max($1.00, 0.25 x ATR_M15)), which
+# sr_tolerance() keeps for level clustering. Live Dec 8-9: 408/817
+# NO ARM cycles were "no level within tolerance of the M5 event".
+V21_ARM_TOL_USD = 2.00
+V21_ARM_TOL_ATR_M15 = 0.50
+
 # S/R cluster tolerance (same convention as V17): max($1.00, 0.25 x ATR_M15).
 V21_SR_TOL_USD = 1.00
 V21_SR_TOL_ATR_M15 = 0.25
@@ -143,6 +185,12 @@ V21_MAX_PER_DIRECTION = 2
 # Pending TTL by level timeframe (seconds).
 #   M1..M10 levels: 15 min.  M15..M45 levels: 60 min.  H1 and up: 4 h.
 V21_TTL_SECONDS = {"micro": 900.0, "inter": 3600.0, "macro": 14400.0}
+
+# V21.2 B-tier TTLs: 2/3 of the A-tier TTLs (B = the weaker setup, so
+# it waits less long). A keeps the V21 TTLs exactly (micro 900 s,
+# inter 3600 s, macro 14400 s). B: micro 600 s, inter 2400 s,
+# macro 9600 s. Release gates are IDENTICAL for A and B.
+V21_TTL_SECONDS_B = {"micro": 600.0, "inter": 2400.0, "macro": 9600.0}
 
 # Release: at most one V21 release per direction per 60 s.
 V21_RELEASE_COOLDOWN_SECONDS = 60.0
@@ -754,15 +802,86 @@ def sr_tolerance(atr_m15):
     return max(V21_SR_TOL_USD, V21_SR_TOL_ATR_M15 * a)
 
 
-def ttl_for_level_tf(level_tf):
-    """Pending TTL by level timeframe: micro (M1..M10) 15 min,
-    intermediate (M15..M45) 60 min, macro (H1 and up) 4 h."""
+def arm_tolerance(atr_m15):
+    """V21.2 arm match tolerance: max($2.00, 0.50 x ATR_M15) — DOUBLE
+    the S/R tolerance. Used ONLY for matching the M5 trigger event
+    level against a candidate level in arm_candidates (Rule 2).
+    sr_tolerance() is untouched (level clustering + the invalidation
+    filter keep the V21 $1.00 / 0.25x values)."""
+    try:
+        a = float(atr_m15 or 0.0)
+    except Exception:
+        a = 0.0
+    return max(V21_ARM_TOL_USD, V21_ARM_TOL_ATR_M15 * a)
+
+
+def ttl_for_level_tf(level_tf, tier="A"):
+    """Pending TTL by level timeframe AND tier (V21.2).
+    A (the V21 values): micro (M1..M10) 15 min, intermediate
+    (M15..M45) 60 min, macro (H1 and up) 4 h. B (weaker setup):
+    2/3 of A — micro 10 min, intermediate 40 min, macro 160 min.
+    The default tier is "A", so every V21 caller behaves exactly
+    as before when it does not pass a tier."""
     tf = str(level_tf or "M15").upper()
+    table = V21_TTL_SECONDS_B if str(tier or "A").upper() == "B" else V21_TTL_SECONDS
     if tf in ("M1", "M2", "M3", "M4", "M5", "M10"):
-        return V21_TTL_SECONDS["micro"]
+        return table["micro"]
     if tf in ("M15", "M20", "M30", "M45"):
-        return V21_TTL_SECONDS["inter"]
-    return V21_TTL_SECONDS["macro"]
+        return table["inter"]
+    return table["macro"]
+
+
+def _m5_event_for_direction(m5, direction):
+    """V21.2: the most recent M5 BOS/CHoCH event in `direction`.
+    V21 keyed Rules 2-3 off ONE global event (last BOS else last
+    CHoCH): when that event ran counter to the M15 regime, NOTHING
+    could arm — even though a valid same-direction event existed.
+    That single-event keying is the main cause of the 408/817 live
+    "no level within tolerance" cycles (the log label hid a direction
+    conflict, not a missing level). Returns (event, "BOS"|"CHoCH")
+    or (None, "") when no event of that direction exists. Ties on
+    idx prefer the BOS (last_bos is scanned first and only a
+    strictly-later idx replaces it). Never raises."""
+    direction = str(direction or "").upper()
+    if direction not in ("BUY", "SELL"):
+        return None, ""
+    best = None
+    best_kind = ""
+    best_idx = -1
+    try:
+        for key, kind in (("last_bos", "BOS"), ("last_choch", "CHoCH")):
+            ev = (m5 or {}).get(key) or {}
+            if not isinstance(ev, dict) or not ev:
+                continue
+            if str(ev.get("direction", "")).upper() != direction:
+                continue
+            try:
+                idx = int(ev.get("idx", -1))
+            except Exception:
+                idx = -1
+            if best is None or idx > best_idx:
+                best, best_kind, best_idx = ev, kind, idx
+    except Exception:
+        return None, ""
+    return best, best_kind
+
+
+def _pending_tier(level_kind, direction, m15_regime):
+    """V21.2 A/B tier for an armed pending. A = BOS retest + on-level
+    M5 BOS/CHoCH + M15 trend aligned with the trade direction.
+    Everything else is B: order block / FVG / range-edge retest
+    without the on-level BOS event, or a BOS retest armed on a range
+    edge instead of a trend. (For an ARMED pending the M5 event is
+    within arm tolerance of the level by Rule 2, so BOS_RETEST +
+    trend alignment is exactly the A definition.) The tier only
+    ranks pendings and shortens the B TTL; release gates are
+    IDENTICAL for A and B."""
+    if str(level_kind or "").upper() == "BOS_RETEST":
+        if direction == "BUY" and m15_regime == "TREND_UP":
+            return "A"
+        if direction == "SELL" and m15_regime == "TREND_DOWN":
+            return "A"
+    return "B"
 
 
 # ---------------------------------------------------------------------------
@@ -773,24 +892,47 @@ def arm_candidates(states, current_price, atr_m15, invalid_levels=None,
                    now=None):
     """Build armable structure pendings from the per-TF states.
 
-    Levels considered (nearest first): retest of the just-broken
-    swing (M5/M15 BOS level), order block, FVG, range edge.
+    Levels considered (A before B, then nearest first): retest of
+    the just-broken swing (M5/M15 BOS level), order block, FVG,
+    range edge.
     BUY arms IFF ALL of these hold (SELL is the exact mirror):
       1. M15 state exists AND (M15 regime is TREND_UP, OR M15 is
          RANGE and the price sits at the range LOW edge
          (range_pct <= 0.35)).
-      2. M5 state exists AND its last BOS or CHoCH is bullish AND
-         the broken level is within S/R tolerance of the candidate
-         level (or the candidate IS that broken swing).
-      3. The breaking candle is strong: body >= 0.6 ATR (M5).
+      2. M5 state exists AND the most recent M5 BOS/CHoCH IN THE
+         TRADE DIRECTION exists AND its level is within the ARM
+         tolerance (max($2.00, 0.50 x ATR_M15)) of the candidate
+         level (range-edge levels are exempt — the edge itself is
+         the level, V21 precedent kept).
+      3. The breaking candle is strong at the ARM threshold:
+         body >= 0.4 ATR (M5). (V21 used 0.6 ATR; the RELEASE
+         confirmation still needs 0.6 ATR on the M1 candle.)
       4. The candidate level is not invalidated (liquidity grab /
          fake BOS — see `invalid_levels`, a set of prices).
+    V21.2 changes vs V21 (live Dec 8-9: 817 NO ARM cycles, 408
+    "no level within tolerance" + 339 "weak candle"):
+      - Rule 2 keys off the M5 event OF THE CANDIDATE'S DIRECTION,
+        not one global last event. V21 armed nothing whenever the
+        single last event ran counter to the M15 regime — even with
+        a valid same-direction event present. That direction
+        conflict, not a missing level, was the main blocker.
+      - The level/event match tolerance is the ARM tolerance
+        (max($2.00, 0.50 x ATR_M15)), double the V21 S/R tolerance.
+      - Rule 3 uses the 0.4 ATR arm threshold (the engine
+        annotates "strong" at V21_ARM_BODY_ATR).
+    A/B tiering (V21.2): each armed pending carries "tier" —
+    A = BOS retest + on-level M5 BOS/CHoCH + M15 trend aligned;
+    B = order block / FVG / range-edge retest without the on-level
+    BOS event (or a BOS retest armed on a range edge). A pendings
+    are ranked before nearer B pendings when choosing the max 4
+    (2 per direction); B gets a shorter TTL (2/3 of A). Release
+    gates are IDENTICAL for A and B.
     Spread / macro / halt / cooldown are ENGINE-side gates and are
     NOT checked here (they need live broker state, not structure).
     Returns a list of pending dicts (at most V21_MAX_PENDINGS, 2 per
-    direction, nearest valid levels first). Each pending:
-      {direction, trigger, level_kind, level_tf, anchor, next_level,
-       ttl_seconds, armed_ts, reason}
+    direction, A first then nearest). Each pending:
+      {direction, trigger, level_kind, level_tf, tier, anchor,
+       next_level, ttl_seconds, armed_ts, reason}
     `anchor` = the swing extreme the SL sits beyond;
     `next_level` = the next structure level in the trade direction
     (0.0 when none — the engine then falls back to 2.0R).
@@ -885,23 +1027,16 @@ def arm_candidates(states, current_price, atr_m15, invalid_levels=None,
         m15_pct = float(m15.get("range_pct", 0.5) or 0.5)
     except Exception:
         m15_pct = 0.5
-    # M5 trigger event: last BOS, else last CHoCH (either direction).
-    m5_ev = m5.get("last_bos") or m5.get("last_choch") or {}
-    m5_ev_dir = str((m5_ev or {}).get("direction", "")).upper()
-    m5_ev_lvl = None
-    m5_ev_strong = False
-    if isinstance(m5_ev, dict) and m5_ev:
-        try:
-            m5_ev_lvl = float(m5_ev.get("level", 0.0) or 0.0)
-        except Exception:
-            m5_ev_lvl = None
-        m5_ev_strong = bool(m5_ev.get("strong", False))
-    ts = float(now if now is not None else time.time())
-    out = []
-    counts = {"BUY": 0, "SELL": 0}
-    for (px, kind, tf, anchor, nxt) in sorted(cands, key=lambda c: abs(c[0] - price)):
-        if len(out) >= V21_MAX_PENDINGS:
-            break
+    # V21.2 ranking: classify every candidate (direction + A/B tier)
+    # FIRST, then rank A before B (a farther A outranks a nearer B),
+    # then nearest-first within a tier. V21 sorted nearest only — so
+    # a near weak level always beat a farther strong one. The
+    # direction lookups are the same as V21 (an event/item at the
+    # level itself, within S/R tolerance); only the RULES below use
+    # the per-direction event and the arm tolerance.
+    arm_tol = arm_tolerance(atr_m15)
+    ranked = []
+    for (px, kind, tf, anchor, nxt) in cands:
         # Direction: a level BELOW the price is a BUY level (retest
         # from above / long at support); a level ABOVE is a SELL level.
         # BOS_RETEST levels keep the direction of their break instead.
@@ -942,6 +1077,16 @@ def arm_candidates(states, current_price, atr_m15, invalid_levels=None,
             direction = "SELL"
         else:
             continue
+        tier = _pending_tier(kind, direction, m15_regime)
+        ranked.append((0 if tier == "A" else 1, abs(px - price),
+                       px, kind, tf, anchor, nxt, direction, tier))
+    ranked.sort(key=lambda r: (r[0], r[1]))
+    ts = float(now if now is not None else time.time())
+    out = []
+    counts = {"BUY": 0, "SELL": 0}
+    for (_rank, _dist, px, kind, tf, anchor, nxt, direction, tier) in ranked:
+        if len(out) >= V21_MAX_PENDINGS:
+            break
         if counts[direction] >= V21_MAX_PER_DIRECTION:
             continue
         # Rule 1: M15 regime (bullish, or range-edge long / range-edge short).
@@ -953,17 +1098,30 @@ def arm_candidates(states, current_price, atr_m15, invalid_levels=None,
                 m15_regime == "RANGE" and m15_pct >= V21_RANGE_EDGE_HI)
         if not rule1:
             continue
-        # Rule 2: M5 BOS/CHoCH in the same direction, at this level.
-        if m5_ev_dir != direction:
+        # Rule 2 (V21.2): the M5 trigger event OF THIS DIRECTION must
+        # exist, and its level must be within the ARM tolerance of
+        # the candidate level — EXCEPT range edges, which never
+        # needed the event to sit on them (V21 precedent, kept).
+        # V21 keyed this off ONE global event at the V21 S/R
+        # tolerance (max($1.00, 0.25x ATR_M15)); the event's own
+        # level always passed, so the binding failure was the
+        # direction conflict (408/817 live cycles) — fixed by the
+        # per-direction lookup below.
+        m5_ev, m5_ev_kind = _m5_event_for_direction(m5, direction)
+        if not isinstance(m5_ev, dict) or not m5_ev:
             continue
-        if m5_ev_lvl is None or abs(m5_ev_lvl - px) > tol:
-            # exception: a RANGE edge level does not need the M5 event
-            # to sit on it — the M5 event only needs to agree in
-            # direction (the edge itself is the level).
-            if kind not in ("RANGE_LOW", "RANGE_HIGH"):
+        try:
+            m5_ev_lvl = float(m5_ev.get("level", 0.0) or 0.0)
+        except Exception:
+            m5_ev_lvl = None
+        if kind not in ("RANGE_LOW", "RANGE_HIGH"):
+            if m5_ev_lvl is None or abs(m5_ev_lvl - px) > arm_tol:
                 continue
-        # Rule 3: the breaking candle is strong.
-        if not m5_ev_strong:
+        # Rule 3 (V21.2): the breaking candle is strong at the ARM
+        # threshold: body >= 0.4 ATR (was 0.6 in V21). The engine
+        # annotates "strong" at V21_ARM_BODY_ATR; the release
+        # confirmation still needs 0.6 ATR on the M1 candle.
+        if not m5_ev.get("strong", False):
             continue
         # All rules hold: arm it.
         try:
@@ -979,13 +1137,14 @@ def arm_candidates(states, current_price, atr_m15, invalid_levels=None,
             "trigger": round(px, 2),
             "level_kind": kind,
             "level_tf": tf,
+            "tier": tier,
             "anchor": round(anchor_f, 2) if anchor_f else 0.0,
             "next_level": round(nxt_f, 2) if nxt_f else 0.0,
-            "ttl_seconds": ttl_for_level_tf(tf),
+            "ttl_seconds": ttl_for_level_tf(tf, tier),
             "armed_ts": ts,
-            "reason": "%s %s @ $%.2f (M15 %s, M5 %s %s)" % (
+            "reason": "%s %s @ $%.2f (M15 %s, M5 %s %s, tier %s)" % (
                 kind, direction, px, m15_regime,
-                m5_ev_dir, "BOS" if m5.get("last_bos") else "CHoCH"),
+                direction, m5_ev_kind, tier),
         })
         counts[direction] += 1
     return out
@@ -995,7 +1154,12 @@ def arm_block_reasons(states, current_price, atr_m15):
     """Human-readable reasons why NO pending armed (for the log).
     Returns a short string naming the first failing rule, or ""
     when arm_candidates() would arm something. Used so a silent
-    no-arm cycle still explains itself (the V16 failure mode)."""
+    no-arm cycle still explains itself (the V16 failure mode).
+    V21.2: the fall-through reason names the real blocker. V21's
+    "no level within tolerance of the M5 event" hid a direction
+    conflict (the single M5 event ran counter to the M15 regime)
+    behind a level-matching label — the Dec 8-9 histogram proved
+    it (408 cycles, all with a strong event present)."""
     m15 = (states or {}).get("M15") or {}
     m5 = (states or {}).get("M5") or {}
     if not m15 or not m5:
@@ -1011,9 +1175,44 @@ def arm_block_reasons(states, current_price, atr_m15):
     m5_ev = m5.get("last_bos") or m5.get("last_choch") or {}
     if not isinstance(m5_ev, dict) or not m5_ev:
         return "M5 has no BOS/CHoCH event"
-    if not m5_ev.get("strong", False):
-        return "M5 break candle weak (body < %.1f ATR)" % V21_STRONG_BODY_ATR
-    return "no level within tolerance of the M5 event"
+    # V21.2: "weak" means NO strong event exists at all (either
+    # direction). V21 only looked at the single last event; a weak
+    # last event next to a strong other-direction event is a
+    # direction story, not a weak-candle story.
+    _any_strong = False
+    for _k in ("last_bos", "last_choch"):
+        _e = m5.get(_k) or {}
+        if isinstance(_e, dict) and _e and _e.get("strong", False):
+            _any_strong = True
+            break
+    if not _any_strong:
+        return "M5 break candle weak (body < %.1f ATR)" % V21_ARM_BODY_ATR
+    # A strong event exists but nothing armed. Distinguish the two
+    # remaining causes: (a) direction conflict — no strong event
+    # agrees with the M15 regime; (b) a strong agreeing event
+    # exists, but no level sits within arm tolerance of it (or
+    # every such level is invalidated). V21 lumped both under one
+    # misleading label; V21.2 names them separately so the next
+    # histogram shows which one actually blocks.
+    for _d in ("BUY", "SELL"):
+        _ev, _kind = _m5_event_for_direction(m5, _d)
+        if not (isinstance(_ev, dict) and _ev and _ev.get("strong", False)):
+            continue
+        if _d == "BUY" and (m15_regime == "TREND_UP"
+                            or (m15_regime == "RANGE"
+                                and m15_pct <= V21_RANGE_EDGE_LO)):
+            return "no level within arm tolerance of the M5 %s event" % _d
+        if _d == "SELL" and (m15_regime == "TREND_DOWN"
+                             or (m15_regime == "RANGE"
+                                 and m15_pct >= V21_RANGE_EDGE_HI)):
+            return "no level within arm tolerance of the M5 %s event" % _d
+    strong_dirs = []
+    for _d in ("BUY", "SELL"):
+        _ev, _kind = _m5_event_for_direction(m5, _d)
+        if isinstance(_ev, dict) and _ev and _ev.get("strong", False):
+            strong_dirs.append(_d)
+    return "no level passes M15 regime + M5 direction (M5 %s vs M15 %s)" % (
+        "/".join(strong_dirs) if strong_dirs else "?", m15_regime)
 
 
 # ---------------------------------------------------------------------------
@@ -1216,9 +1415,10 @@ class V21PendingBook:
         key = "%s:%.2f" % (direction, trigger)
         p = dict(pending)
         self._store[key] = p
-        self._emit("info", "[V21 PENDING ARMED] %s trigger $%.2f (%s, %s) TTL %.0fs — %s" % (
+        self._emit("info", "[V21 PENDING ARMED] %s trigger $%.2f (%s, %s, tier %s) TTL %.0fs — %s" % (
             direction, trigger, str(p.get("level_kind", "?")),
-            str(p.get("level_tf", "?")), float(p.get("ttl_seconds", 0.0) or 0.0),
+            str(p.get("level_tf", "?")), str(p.get("tier", "?")),
+            float(p.get("ttl_seconds", 0.0) or 0.0),
             str(p.get("reason", ""))))
         return p
 

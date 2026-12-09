@@ -49,7 +49,8 @@ except (ImportError, ValueError):
 try:
     from .v21_structure import (
         V21_TFS, V21_NATIVE_RES, V21_DERIVED, V21_FETCH_BARS,
-        V21_MIN_BARS, V21_STRONG_BODY_ATR, V21_MACRO_MIN_BIAS,
+        V21_MIN_BARS, V21_STRONG_BODY_ATR, V21_ARM_BODY_ATR,
+        V21_MACRO_MIN_BIAS,
         V21_MACRO_MAX_AGE_SECONDS, V21_REFRESH_SECONDS,
         V21_RELEASE_COOLDOWN_SECONDS,
         candle_force, atr_wilder, closed_candles, resample_candles,
@@ -63,7 +64,8 @@ except (ImportError, ValueError):
     try:
         from v21_structure import (
             V21_TFS, V21_NATIVE_RES, V21_DERIVED, V21_FETCH_BARS,
-            V21_MIN_BARS, V21_STRONG_BODY_ATR, V21_MACRO_MIN_BIAS,
+            V21_MIN_BARS, V21_STRONG_BODY_ATR, V21_ARM_BODY_ATR,
+            V21_MACRO_MIN_BIAS,
             V21_MACRO_MAX_AGE_SECONDS, V21_REFRESH_SECONDS,
             V21_RELEASE_COOLDOWN_SECONDS,
             candle_force, atr_wilder, closed_candles, resample_candles,
@@ -395,6 +397,20 @@ V20_LOSS_HALT_COUNT = 2         # consecutive V19 losses that halt a user
 # deception scan evaluates recent swings only (see v21_structure).
 # Trading behaviour is UNCHANGED; W1/MN extension deferred
 # (effective range M1..D1 — see the V21.1 README).
+# V21.2 (Dec 9 2026) — "Super Smart" arm fix + A/B tiering (live
+# Dec 8-9: V21.1 armed ZERO pendings in ~18.5 h, 817 NO ARM lines:
+# 408 no-level + 339 weak-candle + 70 mid-zone). Rule 2 now keys off
+# the M5 event OF THE CANDIDATE'S DIRECTION; the level/event match
+# tolerance is max($2.00, 0.50 x ATR_M15); the ARM displacement
+# threshold is 0.4 ATR (engine annotates "strong" at
+# V21_ARM_BODY_ATR; release still needs 0.6 ATR on the M1 candle).
+# A/B tiering ranks A before nearer B and gives B a 2/3 TTL.
+# UNCHANGED: deception invalidation, spread tiers + $3 cap, macro
+# filter, loss halt, cooldown, V13 repair, no-signal invariant,
+# M15 mid-zone, V19 immediate + V15 post-news gated off in V21 mode,
+# size untouched, legacy path KEPT as fallback (NOT gated off —
+# Sinath has not chosen gate-off, and V21 armed zero before this
+# fix). NO win rate and NO profit are promised by V21.2 either.
 V21_ENABLED = True
 V21_CONF_NEUTRAL = 75.0   # dispatch neutral floor for structure releases (== V16/V17 release floor)
 
@@ -2506,9 +2522,12 @@ class QuantGoldExecutionEngine:
                 st = structure_state(lst)
                 st["order_blocks"] = find_order_blocks(lst, st.get("atr", 0.0))
                 st["fvgs"] = find_fvg(lst)
-                # annotate the M5 break events with "strong" (the
-                # breaking candle's body >= 0.6 ATR) — the arm rule
-                # needs it, and structure_state does not carry it.
+                # V21.2: annotate the M5 break events with "strong"
+                # at the ARM threshold (breaking candle body >= 0.4
+                # ATR, V21_ARM_BODY_ATR) — the arm rule needs it, and
+                # structure_state does not carry it. The RELEASE
+                # confirmation still needs 0.6 ATR (V21_STRONG_BODY_ATR,
+                # used by confirm_release for the M1 candle).
                 if tf == "M5":
                     closed = closed_candles(lst)
                     a5 = float(st.get("atr", 0.0) or 0.0)
@@ -2518,7 +2537,7 @@ class QuantGoldExecutionEngine:
                             try:
                                 idx = int(ev.get("idx", -1))
                                 if 0 <= idx < len(closed):
-                                    ev["strong"] = candle_force(closed[idx], a5)["body_atr"] >= V21_STRONG_BODY_ATR
+                                    ev["strong"] = candle_force(closed[idx], a5)["body_atr"] >= V21_ARM_BODY_ATR
                                 else:
                                     ev["strong"] = False
                             except Exception:
