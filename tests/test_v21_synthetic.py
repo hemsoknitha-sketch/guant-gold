@@ -419,13 +419,14 @@ _p = v.find_liquidity_pools(_pl2, 1.0)
 check("equal highs x3 form a buy-side liquidity pool at $102.00",
       _p and _p[0]["price"] == 102.00 and _p[0]["kind"] == "BSL" and _p[0]["count"] == 3,
       "pools=%r" % (_p,))
-check("MTF alignment: M15 up + no higher TF down -> aligned BUY",
-      v.mtf_alignment({"M15": {"regime": "TREND_UP"}, "H1": {"regime": "RANGE"},
+check("MTF alignment (V21.4): M15+H1+D1 all up -> aligned BUY",
+      v.mtf_alignment({"M15": {"regime": "TREND_UP"}, "H1": {"regime": "TREND_UP"},
                        "D1": {"regime": "TREND_UP"}})["aligned"] == "BUY")
 check("MTF alignment: M15 up but H1 down -> NOT aligned (no veto, just information)",
       v.mtf_alignment({"M15": {"regime": "TREND_UP"}, "H1": {"regime": "TREND_DOWN"}})["aligned"] is None)
-check("MTF alignment: M15 down + no higher TF up -> aligned SELL",
-      v.mtf_alignment({"M15": {"regime": "TREND_DOWN"}, "H1": {"regime": "RANGE"}})["aligned"] == "SELL")
+check("MTF alignment (V21.4): M15+H1+D1 all down -> aligned SELL",
+      v.mtf_alignment({"M15": {"regime": "TREND_DOWN"}, "H1": {"regime": "TREND_DOWN"},
+                       "D1": {"regime": "TREND_DOWN"}})["aligned"] == "SELL")
 check("TTL by level TF: M1/M5 900 s, M15 3600 s, H1/MN 14400 s",
       v.ttl_for_level_tf("M5") == 900.0 and v.ttl_for_level_tf("M15") == 3600.0
       and v.ttl_for_level_tf("H1") == 14400.0 and v.ttl_for_level_tf("MN") == 14400.0)
