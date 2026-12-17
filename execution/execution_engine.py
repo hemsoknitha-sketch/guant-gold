@@ -82,6 +82,27 @@ except (ImportError, ValueError):
     except (ImportError, ValueError):
         _V21 = None
 
+# V21.5 exit redesign helpers (execution/v21_5_exit.py, pure stdlib).
+# Separate try/except: on import failure _V21_5 is None and every V21.5
+# gate below falls back to exact V21.4 exit behaviour.
+try:
+    from .v21_5_exit import (
+        v21_5_trail_distance, v21_5_lock_pts, v21_5_runner_sl,
+        v21_5_harvest_allowed, v21_5_early_cut,
+        v21_5_rescue_threshold_pts, v21_5_broker_tp,
+        V21_5_NOISE_BAND_PTS, V21_5_FLIP_MIN_LOSS_PTS)
+    _V21_5 = True
+except (ImportError, ValueError):
+    try:
+        from v21_5_exit import (
+            v21_5_trail_distance, v21_5_lock_pts, v21_5_runner_sl,
+            v21_5_harvest_allowed, v21_5_early_cut,
+            v21_5_rescue_threshold_pts, v21_5_broker_tp,
+            V21_5_NOISE_BAND_PTS, V21_5_FLIP_MIN_LOSS_PTS)
+        _V21_5 = True
+    except (ImportError, ValueError):
+        _V21_5 = None
+
 logger = logging.getLogger("QUANT_GOLD_EXECUTION")
 
 
@@ -135,6 +156,29 @@ V15_PYRAMID_MAX_LAYERS = 3
 V15_PYRAMID_LOT_DECAY = (1.00, 0.70, 0.50)  # layer 1/2/3 size multipliers
 V15_ADMIN_LOSS_ALERT = True  # Super Admin (859271875) ONLY, VIPs profit-only
 V15_FLIP_MAX_SECONDS = 5.0   # APEX flip must execute within 5s (was 45s)
+
+# ===== V21.5 (2026-12-18): EXIT FIX - V21.5: PARTIAL CLOSE DISABLED =====
+# Capital.com DELETE /positions/{dealId} with {"size": ...} closes the
+# WHOLE row. Verified live Dec 17 2026: [V15 PARTIAL FAILED] at
+# 07:46:14 UTC, broker sync confirmed the position closed at 07:46:15
+# UTC, log banked +$1.09 while TP was $3652.61. In
+# shared/capital_engine.py, partial_close_position() detects this and
+# returns PARTIAL_UNSUPPORTED_FULL_CLOSE - but by then the runner is
+# already gone: every exhaustion "partial" actually full-closed the
+# runner at ~+1.5-2.5 pts instead of banking part and letting it ride.
+# V21.5 therefore NEVER calls partial_close_position: the runner is
+# kept whole. On top of that (Sinath's Dec 17 diagnosis, see
+# execution/v21_5_exit.py): no trailing/harvest/early-cut inside the
+# $4.00 noise band, trail distance max($3.00, 1.0xATR_M15) cap $6.50,
+# TP1/TP2 as SL-ratchet locks (BE+$0.80 at peak +$4, +$4 at peak +$8),
+# broker TP = farther of tier TP and structure/release TP, harvest
+# only at peak >= +$6 retaining >= +$4, V13 cut -3.80 -> -5.00,
+# rescue cut (system) -2.00 -> -4.50, 360 flip depth -2.00 -> -4.50.
+# Entry/alignment/arm/release are UNCHANGED from V21.4.
+# Set V21_5_PARTIAL_CLOSE_ENABLED = True ONLY if Capital.com ever
+# verifies a true partial close on DEMO (remaining size really drops).
+V21_5_ENABLED = True
+V21_5_PARTIAL_CLOSE_ENABLED = False
 
 # ===== V16 (2026-12-04): Super Smart Pending Orders in RAM =====
 # Pending BUY STOP / SELL STOP levels are pre-computed from market
@@ -4708,9 +4752,14 @@ class QuantGoldExecutionEngine:
                     signal_data["tp3"] = signal_data.get("prospective_sell", {}).get("tp3", current_price - 90.0)
                 sl_val = float(signal_data["sl"])
                 sl_dist = abs(current_price - sl_val)
-                # V15: clamp a stale prospective SL wider than $9 to $7.50.
+                # V15: clamp a stale prospective SL wider than $9.
+                # V21.5: clamp to $9.00 (V15_SL_MAX), not the $7.50
+                # fallback, so the SL stays as far beyond the
+                # liquidity cluster as the cap allows. Max risk at
+                # the 0.25 oz floor = $2.25/trade.
                 if sl_dist > V15_SL_MAX:
-                    signal_data["sl"] = round(current_price - V15_FLIP_SL_PTS, 2) if action == "BUY" else round(current_price + V15_FLIP_SL_PTS, 2)
+                    _clamp_pts = V15_SL_MAX if (V21_5_ENABLED and _V21_5) else V15_FLIP_SL_PTS
+                    signal_data["sl"] = round(current_price - _clamp_pts, 2) if action == "BUY" else round(current_price + _clamp_pts, 2)
                     sl_val = float(signal_data["sl"])
                     sl_dist = abs(current_price - sl_val)
                 logger.info(f"🔄 [360° AGILE REVERSAL FLIP ENGAGED] Instant flip into {action} @ ${current_price:.2f} (SL: ${sl_val:.2f})!")
@@ -5746,7 +5795,7 @@ class QuantGoldExecutionEngine:
                         direction=action,
                         size=lot_size,
                         sl=sl,
-                        tp=_tier_tp,
+                        tp=(v21_5_broker_tp(action, current_price, _tier_tp, tp3) if (V21_5_ENABLED and _V21_5) else _tier_tp),
                         bypass_quant_eval=True,
                         bypass_citadel=True,
                         setup_type=f"{setup_type}_T{_tier_num}",
@@ -6317,7 +6366,10 @@ class QuantGoldExecutionEngine:
                 _v15_shock_min = V15_SHOCK_MIN_PEAK_PTS if V15_ENABLED else 1.65
                 _v15_retain_pts = V15_WIN_FLOOR_PTS if V15_ENABLED else 0.85
                 _v15_retain_usd = V15_WIN_FLOOR_USD if V15_ENABLED else 0.75
+                _v215_harvest_ok = (not (V21_5_ENABLED and _V21_5)
+                                    or v21_5_harvest_allowed(current_peak_pts, pnl_pts))
                 is_shock_pts = (
+                    _v215_harvest_ok and
                     not is_manual_trade and
                     current_peak_pts >= _v15_shock_min and
                     current_peak_pts <= 150.0 and
@@ -6326,6 +6378,7 @@ class QuantGoldExecutionEngine:
                     upl >= max(_v15_retain_usd, spread * 1.2)
                 )
                 is_shock_upl = (
+                    _v215_harvest_ok and
                     not is_manual_trade and
                     current_peak >= _v15_shock_min and
                     current_peak <= 150.0 and
@@ -6337,7 +6390,7 @@ class QuantGoldExecutionEngine:
                 # Catches sharp reversal pinbars / wicks at peak exhaustion before full 50% retrace occurs!
                 # V15: peak bar raised 1.50 -> 3.00 pts, floor $0.80 -> $1.00.
                 is_exhaustion_harvest = False
-                if not is_manual_trade and (current_peak >= (V15_SHOCK_MIN_PEAK_PTS if V15_ENABLED else 1.50) or current_peak_pts >= (V15_SHOCK_MIN_PEAK_PTS if V15_ENABLED else 1.50)) and upl >= max((V15_WIN_FLOOR_USD if V15_ENABLED else 0.80), spread * 1.2):
+                if _v215_harvest_ok and not is_manual_trade and (current_peak >= (V15_SHOCK_MIN_PEAK_PTS if V15_ENABLED else 1.50) or current_peak_pts >= (V15_SHOCK_MIN_PEAK_PTS if V15_ENABLED else 1.50)) and upl >= max((V15_WIN_FLOOR_USD if V15_ENABLED else 0.80), spread * 1.2):
                     if (upl <= current_peak * 0.80) or (pnl_pts <= current_peak_pts * 0.80):  # Retraced >= 20% from peak
                         try:
                             candles_m1 = getattr(self.mtf_engine, "get_timeframe_df", lambda x: None)("M5")
@@ -6360,7 +6413,7 @@ class QuantGoldExecutionEngine:
                             logger.debug(f"Exhaustion check note: {e_exh}")
 
                 # [V13.0 EARLY INVALIDATION CUT (-2.20 PTS)]
-                if not is_manual_trade and pnl_pts <= -3.80 and cid:
+                if not is_manual_trade and pnl_pts <= (-5.00 if (V21_5_ENABLED and _V21_5) else -3.80) and cid:
                     try:
                         _sig_ec = self.get_cached_gold_signal() or {}
                         _ms_ec = _sig_ec.get("math_summary", {})
@@ -6370,7 +6423,7 @@ class QuantGoldExecutionEngine:
                         _sf_ec = float(_nof_ec.get("sell_force_pct", 50.0) or 50.0)
                         _opp_force = (_sf_ec >= 64.0 and _kv_ec <= -0.025) if dir_side == "BUY" else (_bf_ec >= 64.0 and _kv_ec >= 0.025)
                         _hard_cut = (pnl_pts <= -6.20)
-                        if _opp_force or _hard_cut:
+                        if (v21_5_early_cut(pnl_pts, _opp_force) if (V21_5_ENABLED and _V21_5) else (_opp_force or _hard_cut)):
                             _cut_tag = "V13_HARD_SL_CAP" if _hard_cut else "V13_EARLY_INVALIDATION_CUT"
                             # V20.2 REPAIR: _dl/_lu were never defined
                             # anywhere (NameError -> this cut NEVER fired
@@ -6489,15 +6542,25 @@ class QuantGoldExecutionEngine:
                     # trail must never lock a close below the $1 win floor.
                     # A trail at 1.35 pts locked 56% = +$0.55 wins, which is
                     # exactly the Dec 3-4 CSV pattern (33 wins < $1).
-                    if not is_apex_tp and pnl_pts >= (V15_WAVE_TRAIL_START_PTS if V15_ENABLED else 1.35) and cid:
-                        _lock_frac = 0.78 if pnl_pts >= 12.0 else (0.68 if pnl_pts >= 6.5 else 0.56)
-                        _step_sl = round((entry_p + pnl_pts * _lock_frac) if dir_side == "BUY" else (entry_p - pnl_pts * _lock_frac), 2)
+                    _v215_trail_start = V21_5_NOISE_BAND_PTS if (V21_5_ENABLED and _V21_5) else (V15_WAVE_TRAIL_START_PTS if V15_ENABLED else 1.35)
+                    if not is_apex_tp and current_peak_pts >= _v215_trail_start and cid:
+                        if V21_5_ENABLED and _V21_5:
+                            _atr15_trail = None
+                            try:
+                                _atr15_trail = float(m15_tf.get('atr')) if 'm15_tf' in locals() and isinstance(m15_tf, dict) else None
+                            except Exception:
+                                _atr15_trail = None
+                            _step_sl = v21_5_runner_sl(dir_side, entry_p, current_peak_pts, _atr15_trail)
+                            _lock_frac = (abs(_step_sl - entry_p) / current_peak_pts) if (_step_sl and current_peak_pts > 0) else 0.0
+                        else:
+                            _lock_frac = 0.78 if pnl_pts >= 12.0 else (0.68 if pnl_pts >= 6.5 else 0.56)
+                            _step_sl = round((entry_p + pnl_pts * _lock_frac) if dir_side == "BUY" else (entry_p - pnl_pts * _lock_frac), 2)
                         if not hasattr(self, "_wave_sl_cache"):
                             self._wave_sl_cache = {}
                         _prev_sl_rec = self._wave_sl_cache.get(str(deal_id), (0.0, float(tr.get("sl") or locals().get("sl") or 0.0)))
                         _cur_sl = float(_prev_sl_rec[1] or 0.0)
                         _sl_cd_ok = (time.time() - float(_prev_sl_rec[0] or 0.0)) >= 5.0
-                        _sl_better = _sl_cd_ok and (
+                        _sl_better = _step_sl is not None and _sl_cd_ok and (
                             (dir_side == "BUY" and (_cur_sl <= 0 or _step_sl >= _cur_sl + 0.40) and _step_sl < curr_p - max(0.85, spread * 1.5))
                             or (dir_side == "SELL" and (_cur_sl <= 0 or _step_sl <= _cur_sl - 0.40) and _step_sl > curr_p + max(0.85, spread * 1.5))
                         )
@@ -6514,28 +6577,35 @@ class QuantGoldExecutionEngine:
                                 _atr15_tr = max(4.0, float(m15_tf.get('atr', 5.5) or 5.5)) if 'm15_tf' in locals() else 5.5
                                 _dyn_buf = round(max(2.60, min(6.50, _atr15_tr * 0.65)), 2)
                                 if pnl_pts >= 5.00 and upl >= 1.50 and not tr.get('_v17_partial_done') and float(tr.get('size', 0) or 0) >= 0.02:
-                                    try:
-                                        _half_sz = round(float(tr.get('size')) * 0.5, 2)
-                                        if _half_sz >= 0.01 and cid:
-                                            u_eng_p = capital_engine.get_user_capital_engine(cid, is_demo=is_demo)
-                                            # V15: live close_position(deal_id) takes NO
-                                            # size — calling it with size= raised
-                                            # TypeError inside this bare except, so
-                                            # the V17 partial NEVER actually fired.
-                                            # Use the verified partial_close_position
-                                            # in capital_engine (V15) and verify.
-                                            _pr = await asyncio.to_thread(u_eng_p.partial_close_position, deal_id=deal_id, size=_half_sz)
-                                            if _pr and _pr.get("success"):
-                                                tr['_v17_partial_done'] = True
-                                                logger.info(f'💰🚀 [V17.0 PARTIAL BANK 50%] Closed {_half_sz} lot of #{deal_id} @ +{pnl_pts:.2f} pts | Remaining 50% riding macro wave!')
-                                            else:
-                                                logger.warning(f'⚠️ [V17 PARTIAL FAILED] #{deal_id} partial close refused: {(_pr or {}).get("reason", "unknown")} — position kept whole, trail continues.')
-                                    except Exception:
-                                        pass
+                                    if V21_5_ENABLED and not V21_5_PARTIAL_CLOSE_ENABLED:
+                                        # V21.5: PARTIAL CLOSE DISABLED - Capital.com
+                                        # DELETE closes the whole row, so never call
+                                        # partial_close_position; keep the runner.
+                                        tr['_v17_partial_done'] = True
+                                        logger.info(f"[V21.5 RUNNER KEPT] {dir_side} #{deal_id} @ +{pnl_pts:.2f} pts (${upl:+.2f}) | V17 partial disabled because Capital.com DELETE closes the whole row | runner kept whole, wave trail/APEX/TP unchanged.")
+                                    else:
+                                        try:
+                                            _half_sz = round(float(tr.get('size')) * 0.5, 2)
+                                            if _half_sz >= 0.01 and cid:
+                                                u_eng_p = capital_engine.get_user_capital_engine(cid, is_demo=is_demo)
+                                                # V15: live close_position(deal_id) takes NO
+                                                # size — calling it with size= raised
+                                                # TypeError inside this bare except, so
+                                                # the V17 partial NEVER actually fired.
+                                                # Use the verified partial_close_position
+                                                # in capital_engine (V15) and verify.
+                                                _pr = await asyncio.to_thread(u_eng_p.partial_close_position, deal_id=deal_id, size=_half_sz)
+                                                if _pr and _pr.get("success"):
+                                                    tr['_v17_partial_done'] = True
+                                                    logger.info(f'💰🚀 [V17.0 PARTIAL BANK 50%] Closed {_half_sz} lot of #{deal_id} @ +{pnl_pts:.2f} pts | Remaining 50% riding macro wave!')
+                                                else:
+                                                    logger.warning(f'⚠️ [V17 PARTIAL FAILED] #{deal_id} partial close refused: {(_pr or {}).get("error", "unknown")} — position kept whole, trail continues.')
+                                        except Exception:
+                                            pass
                                 if pnl_pts < 4.50:
                                     pass
                                 else:
-                                    logger.info(f"🛡️📈 [PROGRESSIVE WAVE TRAIL] Ratcheted {dir_side} #{deal_id} SL -> ${_step_sl:.2f} (locking {_lock_frac*100:.0f}% of +{pnl_pts:.2f} pts)")
+                                    logger.info(f"🛡️📈 [PROGRESSIVE WAVE TRAIL] Ratcheted {dir_side} #{deal_id} SL -> ${_step_sl:.2f} (locking {_lock_frac*100:.0f}% of +{current_peak_pts:.2f} pts peak) [V21.5 noise-band trail]")
                 except Exception as _e_apx:
                     logger.debug(f"Apex TP evaluation note: {_e_apx}")
 
@@ -6610,7 +6680,7 @@ class QuantGoldExecutionEngine:
                     (now_curr - getattr(self, "_last_reversal_flip_ts", 0.0)) < 1800.0  # 30-min anti-whipsaw cooldown
                 )
 
-                is_floating_loss = (upl <= -1.50 or pnl_pts <= -2.00)
+                is_floating_loss = (pnl_pts <= V21_5_FLIP_MIN_LOSS_PTS) if (V21_5_ENABLED and _V21_5) else (upl <= -1.50 or pnl_pts <= -2.00)
                 if is_floating_loss and not is_manual_trade and not is_already_flipped:
                     try:
                         from quant_gold_security import get_quant_gold_security_citadel
@@ -6699,39 +6769,54 @@ class QuantGoldExecutionEngine:
                                 except Exception:
                                     pass
                             if _exh:
-                                _p1_sz = round(_sz * V15_PARTIAL1_FRAC, 2)
-                                if _p1_sz >= 0.01:
-                                    _u_eng_v15 = capital_engine.get_user_capital_engine(cid, is_demo=is_demo)
-                                    _pr_v15 = await asyncio.to_thread(_u_eng_v15.partial_close_position, deal_id=deal_id, size=_p1_sz)
-                                    if _pr_v15 and _pr_v15.get("success"):
-                                        _pstate["p1"] = True
-                                        tr["size"] = round(_sz - _p1_sz, 2)
-                                        logger.info(f"💰 [V15 EXHAUSTION PARTIAL 50%] {dir_side} #{deal_id} banked {_p1_sz} lot @ +{pnl_pts:.2f} pts (${upl:+.2f}) | {_exh_why} | runner {tr['size']} lot with trail locking 70-80%")
-                                        await self._notify_admin_loss_only(
-                                            f"🟢 <b>V15 Exhaustion Partial 50%</b> (admin only)\n{dir_side} #{deal_id} | +{pnl_pts:.2f} pts (${upl:+.2f}) | {_exh_why}",
-                                            app=app,
-                                        )
-                                    else:
-                                        logger.warning(f"⚠️ [V15 PARTIAL FAILED] #{deal_id} 50% close refused: {(_pr_v15 or {}).get('reason', 'unknown')} — runner kept whole.")
+                                if V21_5_ENABLED and not V21_5_PARTIAL_CLOSE_ENABLED:
+                                    # V21.5: PARTIAL CLOSE DISABLED - Capital.com
+                                    # DELETE closes the whole row (Dec 17 evidence
+                                    # in the V21.5 constants comment), so never
+                                    # call partial_close_position; keep the runner.
+                                    _pstate["p1"] = True
+                                    logger.info(f"[V21.5 RUNNER KEPT] {dir_side} #{deal_id} @ +{pnl_pts:.2f} pts (${upl:+.2f}) | {_exh_why} | V15 exhaustion partial disabled because Capital.com DELETE closes the whole row | runner kept whole, wave trail/APEX/TP unchanged.")
+                                else:
+                                    _p1_sz = round(_sz * V15_PARTIAL1_FRAC, 2)
+                                    if _p1_sz >= 0.01:
+                                        _u_eng_v15 = capital_engine.get_user_capital_engine(cid, is_demo=is_demo)
+                                        _pr_v15 = await asyncio.to_thread(_u_eng_v15.partial_close_position, deal_id=deal_id, size=_p1_sz)
+                                        if _pr_v15 and _pr_v15.get("success"):
+                                            _pstate["p1"] = True
+                                            tr["size"] = round(_sz - _p1_sz, 2)
+                                            logger.info(f"💰 [V15 EXHAUSTION PARTIAL 50%] {dir_side} #{deal_id} banked {_p1_sz} lot @ +{pnl_pts:.2f} pts (${upl:+.2f}) | {_exh_why} | runner {tr['size']} lot with trail locking 70-80%")
+                                            await self._notify_admin_loss_only(
+                                                f"🟢 <b>V15 Exhaustion Partial 50%</b> (admin only)\n{dir_side} #{deal_id} | +{pnl_pts:.2f} pts (${upl:+.2f}) | {_exh_why}",
+                                                app=app,
+                                            )
+                                        else:
+                                            logger.warning(f"⚠️ [V15 PARTIAL FAILED] #{deal_id} 50% close refused: {(_pr_v15 or {}).get('error', 'unknown')} — runner kept whole.")
                         # --- (a2) second partial: 30% of the ORIGINAL size at +3.0 pts
                         # (scalp: +2.0 pts), runner 20% — fractions are of the
                         # original size, so 50% + 30% leaves exactly 20% riding.
                         if _pstate["p1"] and not _pstate["p2"] and _sz >= 0.03 and pnl_pts >= (V15_PARTIAL2_PTS if _reg.get("mode") == "HOLD" else 2.00) and upl >= 1.50:
-                            _p2_sz = round(_sz * V15_PARTIAL2_FRAC, 2)
-                            if _p2_sz >= 0.01:
-                                _u_eng_v15b = capital_engine.get_user_capital_engine(cid, is_demo=is_demo)
-                                _pr2 = await asyncio.to_thread(_u_eng_v15b.partial_close_position, deal_id=deal_id, size=_p2_sz)
-                                if _pr2 and _pr2.get("success"):
-                                    _pstate["p2"] = True
-                                    tr["size"] = round(_sz - _p1_sz - _p2_sz, 2)
-                                    logger.info(f"💰 [V15 PARTIAL 30%] {dir_side} #{deal_id} banked {_p2_sz} lot @ +{pnl_pts:.2f} pts (${upl:+.2f}) | runner 20% riding.")
+                            if V21_5_ENABLED and not V21_5_PARTIAL_CLOSE_ENABLED:
+                                # V21.5: PARTIAL CLOSE DISABLED - Capital.com
+                                # DELETE closes the whole row, so never call
+                                # partial_close_position; keep the runner.
+                                _pstate["p2"] = True
+                                logger.info(f"[V21.5 RUNNER KEPT] {dir_side} #{deal_id} @ +{pnl_pts:.2f} pts (${upl:+.2f}) | V15 second partial disabled because Capital.com DELETE closes the whole row | runner kept whole, wave trail/APEX/TP unchanged.")
+                            else:
+                                _p2_sz = round(_sz * V15_PARTIAL2_FRAC, 2)
+                                if _p2_sz >= 0.01:
+                                    _u_eng_v15b = capital_engine.get_user_capital_engine(cid, is_demo=is_demo)
+                                    _pr2 = await asyncio.to_thread(_u_eng_v15b.partial_close_position, deal_id=deal_id, size=_p2_sz)
+                                    if _pr2 and _pr2.get("success"):
+                                        _pstate["p2"] = True
+                                        tr["size"] = round(_sz - _p1_sz - _p2_sz, 2)
+                                        logger.info(f"💰 [V15 PARTIAL 30%] {dir_side} #{deal_id} banked {_p2_sz} lot @ +{pnl_pts:.2f} pts (${upl:+.2f}) | runner 20% riding.")
                     except Exception as _e_v15p:
                         logger.debug(f"V15 partial exit note: {_e_v15p}")
                     # --- (b) rescue cut — ALSO for manual/adopted trades ---
                     try:
                         _rescue = False
                         _rescue_why = ""
-                        if pnl_pts <= V15_EARLY_CUT_PNL_PTS and upl <= V15_EARLY_CUT_UPL_USD:
+                        if pnl_pts <= (v21_5_rescue_threshold_pts(is_manual_trade) if (V21_5_ENABLED and _V21_5) else V15_EARLY_CUT_PNL_PTS) and upl <= V15_EARLY_CUT_UPL_USD:
                             try:
                                 _ms = self.get_cached_gold_signal() or {}
                                 _ms_dir = str(_ms.get("action", "")).upper()
@@ -6806,7 +6891,7 @@ class QuantGoldExecutionEngine:
                         # Locks a true positive cash profit floor (+$0.40 to +$0.80 net profit after spread & slippage),
                         # permanently preventing trades from closing at -$0.15 to -$0.50!
                         be_buffer = max(0.80, spread * 1.6)
-                        min_breathing_buf = max(1.50, spread * 2.5)
+                        min_breathing_buf = max(3.00 if (V21_5_ENABLED and _V21_5) else 1.50, spread * 2.5)
                         if dir_side == "BUY":
                             raw_be = entry_p + be_buffer
                             be_level = min(raw_be, curr_p - min_breathing_buf)
