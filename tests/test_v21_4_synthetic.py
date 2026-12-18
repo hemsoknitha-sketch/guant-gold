@@ -99,16 +99,16 @@ check("plain agreement, no other TFs present -> SELL",
 # RANGE / opposing / missing on any of the three -> None.
 check("H1 RANGE breaks BUY alignment",
       v.mtf_alignment(S(M15=UP, H1=RNG, D1=UP))["aligned"] is None)
-check("D1 RANGE breaks BUY alignment",
-      v.mtf_alignment(S(M15=UP, H1=UP, D1=RNG))["aligned"] is None)
+check("V21.6: D1 RANGE no longer breaks BUY alignment",
+      v.mtf_alignment(S(M15=UP, H1=UP, D1=RNG))["aligned"] == "BUY")
 check("H1 opposing (down) breaks BUY alignment",
       v.mtf_alignment(S(M15=UP, H1=DOWN, D1=UP))["aligned"] is None)
-check("D1 opposing (down) breaks BUY alignment",
-      v.mtf_alignment(S(M15=UP, H1=UP, D1=DOWN))["aligned"] is None)
+check("V21.6: D1 opposing (down) no longer breaks BUY alignment",
+      v.mtf_alignment(S(M15=UP, H1=UP, D1=DOWN))["aligned"] == "BUY")
 check("H1 RANGE breaks SELL alignment",
       v.mtf_alignment(S(M15=DOWN, H1=RNG, D1=DOWN))["aligned"] is None)
-check("D1 opposing (up) breaks SELL alignment",
-      v.mtf_alignment(S(M15=DOWN, H1=DOWN, D1=UP))["aligned"] is None)
+check("V21.6: D1 opposing (up) no longer breaks SELL alignment",
+      v.mtf_alignment(S(M15=DOWN, H1=DOWN, D1=UP))["aligned"] == "SELL")
 check("M15 RANGE -> never aligned (even H1/D1 agree up)",
       v.mtf_alignment(S(M15=RNG, H1=UP, D1=UP))["aligned"] is None)
 check("M15 RANGE -> never aligned (even H1/D1 agree down)",
@@ -116,9 +116,9 @@ check("M15 RANGE -> never aligned (even H1/D1 agree down)",
 check("M15 against H1/D1 -> None",
       v.mtf_alignment(S(M15=DOWN, H1=UP, D1=UP))["aligned"] is None
       and v.mtf_alignment(S(M15=UP, H1=DOWN, D1=DOWN))["aligned"] is None)
-check("missing H1 or D1 state -> None (no guessing)",
+check("missing H1 state -> None; missing D1 still aligns (V21.6)",
       v.mtf_alignment(S(M15=UP, D1=UP))["aligned"] is None
-      and v.mtf_alignment(S(M15=UP, H1=UP))["aligned"] is None
+      and v.mtf_alignment(S(M15=UP, H1=UP))["aligned"] == "BUY"
       and v.mtf_alignment(S(M15=UP))["aligned"] is None)
 check("empty / None / malformed input -> None, never raises",
       v.mtf_alignment({})["aligned"] is None

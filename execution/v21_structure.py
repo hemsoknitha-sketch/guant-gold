@@ -795,15 +795,16 @@ def mtf_alignment(states):
     """Alignment table over per-TF structure states:
     {"table": {tf: regime}, "bull": [...], "bear": [...],
      "range": [...], "aligned": "BUY"/"SELL"/None}.
-    V21.4 (2026-12-15, Sinath's decision): aligned BUY iff M15, H1
-    and D1 are ALL TREND_UP; aligned SELL iff all three are
-    TREND_DOWN. Every other TF (H2/H3/H4/H6/H8/W1/MN) is reported
-    in the table/bull/bear lists but no longer vetoes alignment.
-    RANGE (or a missing state) on any of M15/H1/D1 -> None.
-    Before V21.4 this required M15 trend with NO higher TF
-    (H1..MN) opposing — H1-MN unanimity that almost never held
-    live (H2 vetoed BUY for days), so allowed_direction stayed
-    None and legacy/V16/V17 entries were all vetoed.
+    V21.6 (2026-12-18, Sinath's decision): aligned BUY iff M15 and
+    H1 are BOTH TREND_UP; aligned SELL iff both are TREND_DOWN.
+    D1 (and H2/H3/H4/H6/H8/W1/MN) is reported in the
+    table/bull/bear lists but no longer vetoes alignment.
+    RANGE (or a missing state) on M15 or H1 -> None.
+    Before V21.6 (V21.4, 2026-12-15) this required M15+H1+D1
+    agreement — overnight Dec 17-18 journal: aligned=None 1072,
+    aligned BUY/SELL 0, because D1 sat in RANGE while gold moved
+    $3662->$3716->$3679; allowed_direction stayed None and every
+    legacy/V16/V17 entry was vetoed (324 DIRECTION VETOs).
     The arm rule still decides on M15+M5 alone; the aligned
     direction feeds the V21.3 One Brain authority
     (allowed_direction) in the engine."""
@@ -821,14 +822,12 @@ def mtf_alignment(states):
         else:
             rng.append(tf)
     aligned = None
-    # V21.4: M15+H1+D1 agreement only (see docstring).
+    # V21.6: M15+H1 agreement only; D1 reported, no longer vetoes.
     if (table.get("M15") == "TREND_UP"
-            and table.get("H1") == "TREND_UP"
-            and table.get("D1") == "TREND_UP"):
+            and table.get("H1") == "TREND_UP"):
         aligned = "BUY"
     elif (table.get("M15") == "TREND_DOWN"
-            and table.get("H1") == "TREND_DOWN"
-            and table.get("D1") == "TREND_DOWN"):
+            and table.get("H1") == "TREND_DOWN"):
         aligned = "SELL"
     return {"table": table, "bull": bull, "bear": bear, "range": rng,
             "aligned": aligned}

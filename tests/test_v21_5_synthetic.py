@@ -171,8 +171,8 @@ check("V21.4 alignment unchanged: M15+H1+D1 up (H2 down) -> BUY",
       v.mtf_alignment(S(M15=UP, H1=UP, D1=UP, H2=DOWN))["aligned"] == "BUY")
 check("V21.4 alignment unchanged: M15+H1+D1 down (H2 up) -> SELL",
       v.mtf_alignment(S(M15=DOWN, H1=DOWN, D1=DOWN, H2=UP))["aligned"] == "SELL")
-check("V21.4 alignment unchanged: D1 RANGE -> None",
-      v.mtf_alignment(S(M15=UP, H1=UP, D1=RNG))["aligned"] is None)
+check("V21.6 alignment: M15+H1 up, D1 RANGE -> BUY (D1 no veto)",
+      v.mtf_alignment(S(M15=UP, H1=UP, D1=RNG))["aligned"] == "BUY")
 check("V21.4 marker still in v21_structure.py",
       "V21.4" in mod_src and "M15+H1+D1" in mod_src)
 check("engine still derives allowed_direction from mtf_alignment",
