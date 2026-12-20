@@ -60,7 +60,8 @@ try:
         confirm_release, V21PendingBook, deception_scan,
         V21DeceptionLog, arm_tolerance, v21_release_rr,
         invalidated_level_entries, is_invalidated, V21ChoCHTracker,
-        V21_TP_MIN_R)
+        V21_TP_MIN_R, v21_7_release_direction_ok,
+        v21_7_arm_direction_ok)
     _V21 = True
 except (ImportError, ValueError):
     try:
@@ -77,7 +78,8 @@ except (ImportError, ValueError):
             confirm_release, V21PendingBook, deception_scan,
             V21DeceptionLog, arm_tolerance, v21_release_rr,
             invalidated_level_entries, is_invalidated, V21ChoCHTracker,
-            V21_TP_MIN_R)
+            V21_TP_MIN_R, v21_7_release_direction_ok,
+            v21_7_arm_direction_ok)
         _V21 = True
     except (ImportError, ValueError):
         _V21 = None
@@ -646,7 +648,7 @@ def format_gold_signal_card(
         f"🎯 <b>{exec_title} ៖</b>\n"
         f"   └ <b>Tight SL:</b> <code>${sl:.2f}</code> (-{sl_pips:.1f} p)\n"
         f"   └ <b>TP1 (+{tp1_pips} pips):</b> <code>${tp1:.2f}</code> (TP Lock)\n"
-        f"   └ <b>TP2 (+{tp2_pips} pips):</b> <code>${tp2:.2f}</code> (Guaranteed)\n"
+        f"   └ <b>TP2 (+{tp2_pips} pips):</b> <code>${tp2:.2f}</code> (Cash Floor)\n"
         f"   └ <b>TP3 (+{tp3_pips} pips):</b> <code>${tp3:.2f}</code> (Moonshot)\n"
         f"{divider}\n"
         f"💡 <i>{footer_note}</i>"
@@ -674,7 +676,7 @@ def format_gold_tp_card(stage: str, pips: int, direction: str, entry_price: floa
         stage_desc = f"TP1 Hit (+{disp_pips} pips) | TP Lock (Breakeven Armor 0.0R)!"
     elif "TP2" in st:
         disp_pips = min(safe_pips, 190) if safe_pips >= 152 else 152
-        stage_desc = f"TP2 Hit (+{disp_pips} pips) | Guaranteed Cash Floor Locked!"
+        stage_desc = f"TP2 Hit (+{disp_pips} pips) | Cash Floor Locked!"
     elif "TP3" in st:
         disp_pips = min(safe_pips, 280) if safe_pips >= 243 else 243
         stage_desc = f"TP3 Hit (+{disp_pips} pips) | Moonshot Runner Harvested!"
@@ -2963,6 +2965,15 @@ class QuantGoldExecutionEngine:
                 cand["sl_dist"] = sl_dist
                 cand["tp_dist"] = tp_dist
                 cand["rr"] = round(tp_dist / sl_dist, 2) if sl_dist > 0 else 0.0
+                # V21.7 arm direction gate: while aligned, never arm
+                # a counter-structure pending (release gate below is
+                # the mandatory backstop when allowed is None).
+                _arm_ok, _arm_reason = v21_7_arm_direction_ok(
+                    direction, getattr(self, "_v21_3_allowed_direction", None))
+                if not _arm_ok:
+                    self._v21_deduped("arm-dir:%s:%.2f" % (direction, trigger),
+                                      _arm_reason, level="warning")
+                    continue
                 # Arm-time gates: spread, then macro.
                 _m_aligned = True
                 try:
@@ -3062,6 +3073,21 @@ class QuantGoldExecutionEngine:
             except Exception:
                 continue
             if direction not in ("BUY", "SELL"):
+                continue
+            # V21.7 release direction gate FIRST: a pending may not
+            # release against structure (Dec 18 BUY @ $3669.71 into
+            # 0B/15S entered through this path). Refusal keeps the
+            # pending armed, NOT consumed (PROXIMITY WAIT semantics).
+            try:
+                _m15_regime = str((getattr(self, "_v21_states", None) or {}).get("M15", {}).get("regime", "") or "")
+            except Exception:
+                _m15_regime = ""
+            _dir_ok, _dir_reason = v21_7_release_direction_ok(
+                direction, getattr(self, "_v21_3_allowed_direction", None),
+                _m15_regime)
+            if not _dir_ok:
+                self._v21_deduped("rel-dir:%s:%.2f" % (direction, trigger),
+                                  _dir_reason, level="warning")
                 continue
             # Release gates, in order: macro, spread, cooldown,
             # structure confirmation. Each failure logs its reason.
@@ -5362,6 +5388,13 @@ class QuantGoldExecutionEngine:
                         tp1_pips_disp = abs(signal_data['tp1'] - signal_data['current_price']) * 10
                         tp2_pips_disp = abs(signal_data['tp2'] - signal_data['current_price']) * 10
                         tp3_pips_disp = abs(signal_data['tp3'] - signal_data['current_price']) * 10
+                        # V21.7: R labels computed from actual SL/TP
+                        # distances (was hardcoded 1.5R/2.5R/4.0R;
+                        # Dec 18 TP1 labelled 1.5R was actually 6.2R).
+                        _sl_dist_disp = abs(signal_data['current_price'] - signal_data['sl'])
+                        tp1_r_disp = (abs(signal_data['tp1'] - signal_data['current_price']) / _sl_dist_disp) if _sl_dist_disp > 0 else 0.0
+                        tp2_r_disp = (abs(signal_data['tp2'] - signal_data['current_price']) / _sl_dist_disp) if _sl_dist_disp > 0 else 0.0
+                        tp3_r_disp = (abs(signal_data['tp3'] - signal_data['current_price']) / _sl_dist_disp) if _sl_dist_disp > 0 else 0.0
                         prefix_title = "🔄 [TREND REVERSAL FLIP]" if is_reversal_flip else ("⚡ [AGILE PYRAMIDING ENTRY]" if is_pyramid else "🥇 [QUANT GOLD AUTO DISPATCH]")
                         u_res_list = fleet_res.get("user_results", [])
                         breakdown_lines = []
@@ -5379,9 +5412,9 @@ class QuantGoldExecutionEngine:
                             f"━━━━━━━━━━━━━━━━━━━━━━\n"
                             f"📊 <b>Action :</b> <code>{'🟢 BUY' if action == 'BUY' else '🔴 SELL'}</code> @ <code>${signal_data['current_price']:.2f}</code>\n"
                             f"🛡️ <b>Structural SL :</b> <code>${signal_data['sl']:.2f}</code> (-{sl_pips_disp:.0f} pips)\n"
-                            f"🎯 <b>Target TP1 (+1.5R) :</b> <code>${signal_data['tp1']:.2f}</code> (+{tp1_pips_disp:.0f} pips | Breakeven Lock)\n"
-                            f"🎯 <b>Target TP2 (+2.5R) :</b> <code>${signal_data['tp2']:.2f}</code> (+{tp2_pips_disp:.0f} pips | Cash Floor)\n"
-                            f"🚀 <b>Moonshot TP3 (+4.0R) :</b> <code>${signal_data['tp3']:.2f}</code> (+{tp3_pips_disp:.0f} pips | Moonshot)\n"
+                            f"🎯 <b>Target TP1 (+{tp1_r_disp:.1f}R) :</b> <code>${signal_data['tp1']:.2f}</code> (+{tp1_pips_disp:.0f} pips | Breakeven Lock)\n"
+                            f"🎯 <b>Target TP2 (+{tp2_r_disp:.1f}R) :</b> <code>${signal_data['tp2']:.2f}</code> (+{tp2_pips_disp:.0f} pips | Cash Floor)\n"
+                            f"🚀 <b>Moonshot TP3 (+{tp3_r_disp:.1f}R) :</b> <code>${signal_data['tp3']:.2f}</code> (+{tp3_pips_disp:.0f} pips | Moonshot)\n"
                             f"⚡ <b>19-TF Alignment :</b> <code>{signal_data['mtf_summary']['counts']['bullish']}B / {signal_data['mtf_summary']['counts']['bearish']}S</code>\n"
                             f"🧠 <b>Win Confidence :</b> <code>{signal_data['confidence']:.1f}%</code>\n"
                             f"━━━━━━━━━━━━━━━━━━━━━━\n"

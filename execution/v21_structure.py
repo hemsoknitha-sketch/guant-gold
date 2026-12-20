@@ -833,6 +833,67 @@ def mtf_alignment(states):
             "aligned": aligned}
 
 
+# V21.7: pending arm/release direction gate — a V21 pending may not
+# arm (when aligned) or release against structure.
+def v21_7_release_direction_ok(direction, allowed_direction, m15_regime):
+    """V21.7 (2026-12-21, Sinath's decision): may a V21 structure
+    pending of `direction` release right now? Returns (ok, reason).
+
+    Evidence: Dec 18 16:11 PP the system dispatched BUY @ $3669.71
+    (0.25 oz, SL $3662.82) while its own dispatch claimed 19-TF
+    alignment 0B/15S. Journal audit: aligned SELL 438, None 1631,
+    BUY 0, DIRECTION VETO 528 — the veto worked on legacy/V16/V17
+    paths; the BUY entered via V21 pending release, which by V21.3
+    design did not require alignment (pendings were the authority).
+    That let a pending release counter-structure with nothing
+    stopping it. This gate closes that path:
+
+      - allowed_direction BUY/SELL: release direction must EQUAL it.
+      - allowed_direction None: release direction must not oppose
+        the M15 regime (BUY blocked when M15 TREND_DOWN, SELL
+        blocked when M15 TREND_UP; M15 RANGE allows either,
+        subject to all existing gates).
+
+    A refusal is not an error and must NOT consume the pending —
+    the caller keeps it armed until TTL or structure turns (same
+    semantics as PROXIMITY WAIT). Unknown direction/regime values
+    fail closed for the release path only when they positively
+    oppose; unrecognised regime strings are treated as RANGE."""
+    d = str(direction or "").upper()
+    allowed = str(allowed_direction or "").upper()
+    m15 = str(m15_regime or "").upper()
+    if d not in ("BUY", "SELL"):
+        return (False, "[V21.7 RELEASE DIRECTION GATE] %s release refused: unknown direction (allowed_direction=%s, M15=%s)" % (
+            d or "?", allowed or "None", m15 or "?"))
+    if allowed in ("BUY", "SELL"):
+        if d != allowed:
+            return (False, "[V21.7 RELEASE DIRECTION GATE] %s release refused: allowed_direction is %s, M15 regime %s — pending stays armed, not consumed" % (
+                d, allowed, m15 or "?"))
+        return (True, "")
+    # allowed_direction is None: M15 regime is the authority.
+    if d == "BUY" and m15 == "TREND_DOWN":
+        return (False, "[V21.7 RELEASE DIRECTION GATE] BUY release refused: allowed_direction is None and M15 regime is TREND_DOWN — pending stays armed, not consumed")
+    if d == "SELL" and m15 == "TREND_UP":
+        return (False, "[V21.7 RELEASE DIRECTION GATE] SELL release refused: allowed_direction is None and M15 regime is TREND_UP — pending stays armed, not consumed")
+    return (True, "")
+
+
+def v21_7_arm_direction_ok(direction, allowed_direction):
+    """V21.7 arm-side companion: when structure is aligned
+    (allowed_direction BUY/SELL), refuse to ARM a pending whose
+    direction opposes it — prevents far counter-trend pendings
+    (e.g. a BUY pending sitting armed through SELL alignment)
+    from existing at all. When allowed_direction is None arming
+    is allowed; the release gate above still applies at release
+    time. Returns (ok, reason)."""
+    d = str(direction or "").upper()
+    allowed = str(allowed_direction or "").upper()
+    if allowed in ("BUY", "SELL") and d in ("BUY", "SELL") and d != allowed:
+        return (False, "[V21.7 ARM DIRECTION GATE] %s arm refused: allowed_direction is %s — counter-structure pendings are not armed while aligned" % (
+            d, allowed))
+    return (True, "")
+
+
 def sr_tolerance(atr_m15):
     """S/R cluster tolerance: max($1.00, 0.25 x ATR_M15) — the V17
     convention. Two levels closer than this are the SAME level."""
