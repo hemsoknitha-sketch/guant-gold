@@ -52,6 +52,24 @@ def _get_tradfi_precision(epic_str: str, price_val: float = 0.0) -> int:
 # Global set of account IDs that returned error.invalid.accountId (preventing log noise and repetitive failures)
 _GLOBAL_INVALID_SWITCH_ACCOUNTS = {"332192407263204548"}
 
+# V21.9: account identity guard. A missing account id must stay
+# missing: the literal strings "None"/"null"/"undefined" (from
+# str(None) and similar) are NOT account ids. Dec 21 13:53 PP a
+# demo engine whose demo_account_id was missing carried desired
+# account "None"; the switch to "None" failed, authenticate()
+# still claimed success on Sinath's DEMO account, and a second
+# BUY 0.25 was submitted there (duplicate-position risk).
+def _v21_9_normalize_account_id(value) -> str:
+    """Normalize an account id: None/empty/"None"/"null"/
+    "undefined" (case-insensitive, stripped) -> ""; otherwise
+    the stripped string."""
+    if value is None:
+        return ""
+    text = str(value).strip()
+    if text.lower() in ("", "none", "null", "undefined"):
+        return ""
+    return text
+
 FOREX_FIAT_CURRENCIES = {
     "EUR", "GBP", "USD", "JPY", "AUD", "CAD", "CHF", "NZD",
     "SGD", "HKD", "CNH", "SEK", "NOK", "ZAR", "MXN", "TRY", "PLN"
@@ -543,7 +561,7 @@ class CapitalComEngine:
         self._custom_chat_id: Optional[int] = custom_chat_id
         self.chat_id: Optional[int] = custom_chat_id
         self.last_auth_error: str = ""
-        self.desired_account_id: str = str(desired_account_id or "").strip()
+        self.desired_account_id: str = _v21_9_normalize_account_id(desired_account_id)
 
         raw_key = (api_key or "").strip()
         raw_id = (identifier or "").strip()
@@ -677,17 +695,37 @@ class CapitalComEngine:
                 current_acc = str(body.get("currentAccountId") or "")
                 self.active_account_id = current_acc
 
-                # Auto-switch to desired account if specified and different from currentAccountId
-                if self.desired_account_id and self.desired_account_id != current_acc:
-                    if self.desired_account_id in _GLOBAL_INVALID_SWITCH_ACCOUNTS:
-                        logger.debug(f"ℹ️ [Capital.com] Desired account {self.desired_account_id} not switchable on current session credentials; skipping auto-switch.")
+                # Auto-switch to desired account if specified and different from currentAccountId.
+                # V21.9: account identity guard - if the desired account cannot be
+                # made active, authentication FAILS. Never claim "Session
+                # established successfully" on the wrong account (Dec 21 13:53 PP:
+                # switch to "None" failed, success was claimed on Sinath's DEMO
+                # account, and a second BUY 0.25 was submitted there).
+                desired_acc = _v21_9_normalize_account_id(self.desired_account_id)
+                self.desired_account_id = desired_acc
+                if desired_acc and desired_acc != current_acc:
+                    if desired_acc in _GLOBAL_INVALID_SWITCH_ACCOUNTS:
+                        msg = (
+                            f"[V21.9 ACCOUNT GUARD] Desired account {desired_acc} is not "
+                            f"switchable on current session credentials and active account "
+                            f"remains {current_acc}; refusing session on the wrong account."
+                        )
+                        logger.error(msg)
+                        self.last_auth_error = msg
+                        return False, msg
+                    logger.info(f"🔄 [Capital.com] Auto-switching session to requested account {desired_acc}...")
+                    switched = self.switch_account(desired_acc)
+                    if switched:
+                        self.active_account_id = desired_acc
                     else:
-                        logger.info(f"🔄 [Capital.com] Auto-switching session to requested account {self.desired_account_id}...")
-                        switched = self.switch_account(self.desired_account_id)
-                        if switched:
-                            self.active_account_id = self.desired_account_id
-                        else:
-                            logger.warning(f"⚠️ [Capital.com] Could not switch to {self.desired_account_id}, active remains {current_acc}")
+                        msg = (
+                            f"[V21.9 ACCOUNT GUARD] Could not switch to desired account "
+                            f"{desired_acc}, active remains {current_acc}; refusing "
+                            f"session on the wrong account."
+                        )
+                        logger.error(msg)
+                        self.last_auth_error = msg
+                        return False, msg
 
                 target_cid = getattr(self, "chat_id", None) or getattr(self, "_custom_chat_id", None)
                 if target_cid and self.active_account_id:
@@ -732,6 +770,23 @@ class CapitalComEngine:
                                 self._auth_backoff_until = 0.0
                                 body_fb = res_fb.json()
                                 self.active_account_id = body_fb.get("currentAccountId")
+                                # V21.9: account identity guard - the .env recovery
+                                # session is the super-admin demo account; never
+                                # claim success on it for a different desired account.
+                                desired_fb = _v21_9_normalize_account_id(self.desired_account_id)
+                                if desired_fb and str(self.active_account_id or "") != desired_fb:
+                                    if self.switch_account(desired_fb):
+                                        self.active_account_id = desired_fb
+                                    else:
+                                        msg = (
+                                            f"[V21.9 ACCOUNT GUARD] .env recovery session is on "
+                                            f"account {self.active_account_id}, desired account is "
+                                            f"{desired_fb} and the switch failed; refusing session "
+                                            f"on the wrong account."
+                                        )
+                                        logger.error(msg)
+                                        self.last_auth_error = msg
+                                        return False, msg
                                 msg = f"Session established successfully [DEMO ($10,000 Virtual) via System .env Recovery]! Account ID: {self.active_account_id}"
                                 logger.info(msg)
                                 return True, msg
@@ -756,6 +811,22 @@ class CapitalComEngine:
                             self._auth_backoff_until = 0.0
                             body_live = res_live.json()
                             self.active_account_id = body_live.get("currentAccountId")
+                            # V21.9: account identity guard - never claim success
+                            # on an auto-detected account that is not the desired one.
+                            desired_live = _v21_9_normalize_account_id(self.desired_account_id)
+                            if desired_live and str(self.active_account_id or "") != desired_live:
+                                if self.switch_account(desired_live):
+                                    self.active_account_id = desired_live
+                                else:
+                                    msg = (
+                                        f"[V21.9 ACCOUNT GUARD] Auto-detected session is on "
+                                        f"account {self.active_account_id}, desired account is "
+                                        f"{desired_live} and the switch failed; refusing session "
+                                        f"on the wrong account."
+                                    )
+                                    logger.error(msg)
+                                    self.last_auth_error = msg
+                                    return False, msg
                             msg = f"Session established successfully [LIVE MAINNET (Auto-Detected)]! Account ID: {self.active_account_id}"
                             logger.info(msg)
                             return True, msg
@@ -1044,6 +1115,59 @@ class CapitalComEngine:
         except Exception as e:
             logger.debug(f"switch_account exception: {e}")
         return False
+
+    def _v21_9_account_guard(self) -> Tuple[bool, str]:
+        """
+        V21.9: account identity guard - final pre-submission check.
+
+        An order may only be submitted when the session's active
+        account is PROVEN to be the engine's desired account:
+          * desired set: active must equal desired (one switch
+            attempt is allowed); otherwise the order is blocked.
+          * desired empty: only the super-admin engine may proceed
+            (the factory always sets a desired account for the
+            super admin; this covers direct admin construction).
+            Any other/unknown chat id has unproven identity and is
+            blocked - e.g. a VIP demo-sandbox engine built with
+            env (super-admin) demo credentials must never submit
+            onto Sinath's demo account.
+        Returns (True, "") to proceed, (False, reason) to block.
+        Never used to guard close/stop management.
+        """
+        desired = _v21_9_normalize_account_id(getattr(self, "desired_account_id", ""))
+        cid = getattr(self, "_custom_chat_id", None)
+        if desired:
+            active = _v21_9_normalize_account_id(getattr(self, "active_account_id", ""))
+            if not active:
+                try:
+                    self.ensure_session()
+                except Exception:
+                    pass
+                active = _v21_9_normalize_account_id(getattr(self, "active_account_id", ""))
+            if active != desired:
+                switched = False
+                try:
+                    switched = bool(self.switch_account(desired))
+                except Exception:
+                    switched = False
+                active = _v21_9_normalize_account_id(getattr(self, "active_account_id", ""))
+                if not switched or active != desired:
+                    reason = (
+                        f"[V21.9 ACCOUNT GUARD] order blocked: desired account {desired} "
+                        f"!= active account {active or 'unknown'} (chat_id={cid}); "
+                        f"refusing to submit on an unproven/wrong account."
+                    )
+                    logger.error(reason)
+                    return False, reason
+            return True, ""
+        if cid == SUPER_ADMIN_ID:
+            return True, ""
+        reason = (
+            f"[V21.9 ACCOUNT GUARD] order blocked: no desired account id for "
+            f"chat_id={cid}; account identity unproven, refusing to submit."
+        )
+        logger.error(reason)
+        return False, reason
 
     def get_account_transactions(self, last_period_seconds: int = 604800) -> List[Dict[str, Any]]:
         """
@@ -1507,6 +1631,11 @@ class CapitalComEngine:
         Executes a Market CFD order on Capital.com with full risk protection.
         Guarantees cross-engine mutex isolation against concurrent double execution on the same epic.
         """
+        # V21.9: account identity guard - final choke point, before
+        # the mutex and before any core/order submission.
+        _guard_ok, _guard_reason = self._v21_9_account_guard()
+        if not _guard_ok:
+            return {"success": False, "error": _guard_reason}
         resolved_epic = EPIC_MAP.get(str(epic).upper(), str(epic).upper())
         _user_id = str(
             getattr(self, "active_account_id", "")
@@ -3092,6 +3221,12 @@ class CapitalComEngine:
                 "error": "LOCKED: Please connect your personal Capital.com API key via /capital API <Key> <Email> <Password>."
             }
 
+        # V21.9: account identity guard - before any balance/governor
+        # read on a possibly wrong account.
+        _guard_ok, _guard_reason = self._v21_9_account_guard()
+        if not _guard_ok:
+            return {"success": False, "error": _guard_reason}
+
         if not self.is_demo and user_cid and not db.is_capital_user_authorized(user_cid):
             return {
                 "success": False,
@@ -3595,7 +3730,9 @@ def get_user_capital_engine(chat_id: int, is_demo: Optional[bool] = None) -> Cap
         # Priority 2: VIP User with valid custom credentials matching requested environment
         if creds and (raw_key or creds.get("account_id")):
             cred_is_demo = bool(creds.get("is_demo", False))
-            target_acc = str(creds.get("demo_account_id") if is_demo else creds.get("account_id") or "").strip()
+            # V21.9: account identity guard - parentheses fix: a missing
+            # demo_account_id used to become the literal string "None".
+            target_acc = _v21_9_normalize_account_id(str((creds.get("demo_account_id") if is_demo else creds.get("account_id")) or ""))
             if raw_key and raw_key != "ENV_VAULT":
                 if cred_is_demo == is_demo:
                     engine = CapitalComEngine(
