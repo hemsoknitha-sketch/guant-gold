@@ -105,6 +105,43 @@ except (ImportError, ValueError):
     except (ImportError, ValueError):
         _V21_5 = None
 
+# V22 structure-zone + risk-sizing helpers (execution/v22_zone.py,
+# pure stdlib). Separate try/except: on import failure _V22 is None
+# and the V21 structure path runs exact V21.9 behaviour.
+try:
+    from .v22_zone import (
+        build_plan as v22_build_plan, risk_size as v22_risk_size,
+        session_window as v22_session_window,
+        session_map_line as v22_session_map_line,
+        structural_invalidation as v22_structural_invalidation,
+        v22_exit_decision)
+    _V22 = True
+except (ImportError, ValueError):
+    try:
+        from v22_zone import (
+            build_plan as v22_build_plan, risk_size as v22_risk_size,
+            session_window as v22_session_window,
+            session_map_line as v22_session_map_line,
+            structural_invalidation as v22_structural_invalidation,
+            v22_exit_decision)
+        _V22 = True
+    except (ImportError, ValueError):
+        _V22 = None
+
+# V22 (2026-12-22, Sinath approved): clear structure zones only
+# (score >= 60: H4/H1 bias + M15 + zone kind + liquidity footprint),
+# full plan precomputed at arm time (Pending In Memory), structural
+# SL beyond anchor/liquidity cluster + ATR buffer (no $9 cap, max
+# $25 disclosed, [V22 SL TOO FAR] skip), risk-based sizing max
+# 0.50 oz (budget min($2.25, max($1.00, avail*6%)) / SL distance,
+# replaces the 0.25 oz floor for V22 pendings only), session/news
+# pre-arm map, and for V22 trades no dollar early cut / rescue /
+# harvest - structural M15 invalidation + broker SL only, trailing
+# after TP1 (TP1 lock BE+$0.80, TP2 lock TP1 area, TP3 broker TP).
+# UNCHANGED: direction veto, V21.6 alignment, V21.7 gate, V21.9
+# account guard, spread/macro blocks, R:R >= 2.0, SIZE BLOCK <= $10.
+V22_ENABLED = True
+
 logger = logging.getLogger("QUANT_GOLD_EXECUTION")
 
 
@@ -2559,6 +2596,39 @@ class QuantGoldExecutionEngine:
             except Exception:
                 pass
 
+    def _v22_log_session_map(self, states, current_price, now):
+        """V22 session/news pre-arm map: one [V22 SESSION MAP] line
+        per session window (Asia 23:00 / London 08:00 / NY 13:30
+        UTC, 30 min before to 30 min after) or V16 news-arm window.
+        Zones in the book were armed from this map with full plans;
+        macro + spread gates during the spike itself are unchanged."""
+        if not (V22_ENABLED and _V22):
+            return
+        try:
+            _sess, _mins = v22_session_window(now)
+            _news, _phase, _ev = (False, "", "")
+            try:
+                _news, _phase, _ev = self._v16_news_arm_window()
+            except Exception:
+                pass
+            if not _sess and not _news:
+                return
+            _key = "%s:%s:%s" % (_sess or "", _phase if _news else "",
+                                 time.strftime("%Y-%m-%d-%H", time.gmtime(now)))
+            _seen = getattr(self, "_v22_map_seen", None)
+            if not isinstance(_seen, set):
+                _seen = set()
+                self._v22_map_seen = _seen
+            if _key in _seen:
+                return
+            _seen.add(_key)
+            logger.info(v22_session_map_line(
+                states, current_price,
+                self._v21_book.all() if getattr(self, "_v21_book", None) else [],
+                _sess, (_ev or _phase) if _news else ""))
+        except Exception:
+            pass
+
     def _v21_3_invalidated(self, direction, price):
         """V21.3 Rule 2 — True when `price` sits within the ARM
         tolerance of a V21-invalidated level FOR `direction`. Fails
@@ -2934,6 +3004,7 @@ class QuantGoldExecutionEngine:
             except Exception:
                 why = ""
             self._v21_deduped("arm-none", "[V21 NO ARM] no structure pending arms: %s" % why)
+            self._v22_log_session_map(states, current_price, now)
             return True
         try:
             atr_h1 = float((states.get("H1") or {}).get("atr", 0.0) or 0.0)
@@ -2947,24 +3018,64 @@ class QuantGoldExecutionEngine:
                 trigger = float(cand.get("trigger", 0.0) or 0.0)
                 anchor = float(cand.get("anchor", 0.0) or 0.0)
                 nxt = float(cand.get("next_level", 0.0) or 0.0)
-                # SL/TP from the trigger (V16 conventions, single
-                # source of truth: _v16_sl_distance / _v16_tp_price).
-                sl_dist = _v16_sl_distance(atr_m15, atr_h1)
-                if direction == "BUY":
-                    sl = anchor - 0.30 * atr_m15 if anchor else trigger - sl_dist
-                    sl = max(trigger - 9.00, min(trigger - 4.00, sl))
+                if V22_ENABLED and _V22:
+                    # V22: zone quality gate + full precomputed plan
+                    # (Pending In Memory). Enrich displacement/gap
+                    # evidence from the stored OB/FVG lists first.
+                    for _st22 in (states.get("M5") or {}, states.get("M15") or {}):
+                        for _ob in (_st22.get("order_blocks") or []):
+                            try:
+                                _mid = (float(_ob.get("top", 0.0) or 0.0) + float(_ob.get("bottom", 0.0) or 0.0)) / 2.0
+                                if abs(_mid - trigger) <= arm_tolerance(atr_m15):
+                                    cand["disp_atr"] = float(_ob.get("disp_atr", 0.0) or 0.0)
+                            except Exception:
+                                pass
+                        for _fv in (_st22.get("fvgs") or []):
+                            try:
+                                _mid = (float(_fv.get("top", 0.0) or 0.0) + float(_fv.get("bottom", 0.0) or 0.0)) / 2.0
+                                if abs(_mid - trigger) <= arm_tolerance(atr_m15):
+                                    cand["gap_pts"] = float(_fv.get("gap_pts", 0.0) or 0.0)
+                            except Exception:
+                                pass
+                    _plan22, _why22 = v22_build_plan(
+                        cand, states, atr_m15,
+                        pools=(dec.get("pools") or []),
+                        grabs=(dec.get("grabs") or []))
+                    if _plan22 is None:
+                        self._v21_deduped("v22-zone:%s:%.2f" % (direction, trigger),
+                                          _why22, level="warning")
+                        continue
+                    cand.update(_plan22)
+                    sl = float(cand["sl"])
+                    tp = float(cand["tp"])
+                    sl_dist = float(cand["sl_dist"])
+                    tp_dist = float(cand["tp_dist"])
+                    logger.info("[V22 ZONE] %s %s (%s) @ $%.2f score %d (%s) | plan SL $%.2f (dist $%.2f) TP1 $%.2f TP2 $%.2f TP3 $%.2f RR %.2f" % (
+                        direction, str(cand.get("level_kind", "?")),
+                        str(cand.get("level_tf", "?")), trigger,
+                        int(cand.get("v22_zone_score", 0) or 0),
+                        ", ".join(cand.get("v22_zone_reasons") or []),
+                        sl, sl_dist, float(cand["tp1"]), float(cand["tp2"]),
+                        float(cand["tp3"]), float(cand.get("rr", 0.0) or 0.0)))
                 else:
-                    sl = anchor + 0.30 * atr_m15 if anchor else trigger + sl_dist
-                    sl = min(trigger + 9.00, max(trigger + 4.00, sl))
-                sl = round(sl, 2)
-                sl_dist = round(abs(trigger - sl), 2)
-                tp = _v16_tp_price(direction, trigger, sl_dist, nxt)
-                tp_dist = round(abs(tp - trigger), 2)
-                cand["sl"] = sl
-                cand["tp"] = tp
-                cand["sl_dist"] = sl_dist
-                cand["tp_dist"] = tp_dist
-                cand["rr"] = round(tp_dist / sl_dist, 2) if sl_dist > 0 else 0.0
+                    # SL/TP from the trigger (V16 conventions, single
+                    # source of truth: _v16_sl_distance / _v16_tp_price).
+                    sl_dist = _v16_sl_distance(atr_m15, atr_h1)
+                    if direction == "BUY":
+                        sl = anchor - 0.30 * atr_m15 if anchor else trigger - sl_dist
+                        sl = max(trigger - 9.00, min(trigger - 4.00, sl))
+                    else:
+                        sl = anchor + 0.30 * atr_m15 if anchor else trigger + sl_dist
+                        sl = min(trigger + 9.00, max(trigger + 4.00, sl))
+                    sl = round(sl, 2)
+                    sl_dist = round(abs(trigger - sl), 2)
+                    tp = _v16_tp_price(direction, trigger, sl_dist, nxt)
+                    tp_dist = round(abs(tp - trigger), 2)
+                    cand["sl"] = sl
+                    cand["tp"] = tp
+                    cand["sl_dist"] = sl_dist
+                    cand["tp_dist"] = tp_dist
+                    cand["rr"] = round(tp_dist / sl_dist, 2) if sl_dist > 0 else 0.0
                 # V21.7 arm direction gate: while aligned, never arm
                 # a counter-structure pending (release gate below is
                 # the mandatory backstop when allowed is None).
@@ -2996,6 +3107,7 @@ class QuantGoldExecutionEngine:
             except Exception as _e:
                 self._v21_deduped("arm-one", "[V21 ARM FAIL] candidate %s raised %s: %s" % (
                     cand, type(_e).__name__, _e), level="warning")
+        self._v22_log_session_map(states, current_price, now)
         return True
 
     def _v21_cycle(self, current_price, spread):
@@ -3169,12 +3281,34 @@ class QuantGoldExecutionEngine:
                 (tp_dist / sl_dist) if sl_dist > 0 else 0.0,
                 float(spread or 0.0), sp_tier,
                 str(pending.get("level_kind", "?")), str(pending.get("level_tf", "?"))))
-            return {"direction": direction, "entry": round(price, 2), "sl": sl,
+            _rel22 = {"direction": direction, "entry": round(price, 2), "sl": sl,
                     "tp": tp, "tp2": round(tp + 0.5 * tp_dist * sign, 2),
                     "tp3": round(tp + 1.0 * tp_dist * sign, 2),
                     "lot": V19_LOT_FIXED,
                     "level_kind": str(pending.get("level_kind", "?")),
                     "level_tf": str(pending.get("level_tf", "?"))}
+            if pending.get("v22"):
+                # V22: stored plan verbatim (never recomputed at
+                # release; R:R was rechecked in confirm_release).
+                _rel22["tp"] = float(pending.get("tp1", tp) or tp)
+                _rel22["tp1"] = float(pending.get("tp1", tp) or tp)
+                _rel22["tp2"] = float(pending.get("tp2", tp) or tp)
+                _rel22["tp3"] = float(pending.get("tp3", tp) or tp)
+                _rel22["v22_plan"] = {
+                    "v22": True,
+                    "zone_score": pending.get("v22_zone_score"),
+                    "zone_level": pending.get("v22_zone_level"),
+                    "invalidation_level": pending.get("v22_invalidation_level"),
+                    "sl": sl, "sl_dist": pending.get("sl_dist"),
+                    "tp1": _rel22["tp1"], "tp2": _rel22["tp2"],
+                    "tp3": _rel22["tp3"],
+                    "level_kind": _rel22["level_kind"],
+                    "level_tf": _rel22["level_tf"],
+                }
+                logger.info("[V22 ZONE] released %s score %s plan SL $%.2f TP1 $%.2f TP2 $%.2f TP3 $%.2f (stored plan, R:R rechecked)" % (
+                    direction, str(pending.get("v22_zone_score", "?")), sl,
+                    _rel22["tp1"], _rel22["tp2"], _rel22["tp3"]))
+            return _rel22
         return None
 
     def _v19_try_immediate_entry(self, direction, signal_data, current_price, confidence):
@@ -4594,6 +4728,9 @@ class QuantGoldExecutionEngine:
                 signal_data["v21_lot"] = float(_v21_released["lot"])
                 signal_data["v17_lot"] = float(_v21_released["lot"])
                 signal_data["v21_released"] = True
+                if _v21_released.get("v22_plan"):
+                    signal_data["tp1"] = float(_v21_released.get("tp1", _tp_v21) or _tp_v21)
+                    signal_data["v22_plan"] = _v21_released["v22_plan"]
                 signal_data["v21_level"] = "%s %s" % (
                     str(_v21_released.get("level_kind", "?")),
                     str(_v21_released.get("level_tf", "?")))
@@ -5367,7 +5504,8 @@ class QuantGoldExecutionEngine:
                     is_reversal_flip=is_reversal_flip,
                     is_pyramid=is_pyramid,
                     is_v19_immediate=(_v19_immediate is not None),
-                    is_v21_structure=(_v21_released is not None)
+                    is_v21_structure=(_v21_released is not None),
+                    v22_plan=(signal_data.get("v22_plan") if _v21_released is not None else None)
                 )
                 dispatched_count = fleet_res.get("dispatched_count", 0)
 
@@ -5467,7 +5605,8 @@ class QuantGoldExecutionEngine:
         is_reversal_flip: bool = False,
         is_pyramid: bool = False,
         is_v19_immediate: bool = False,
-        is_v21_structure: bool = False
+        is_v21_structure: bool = False,
+        v22_plan: dict = None
     ) -> Dict[str, Any]:
         """
         High-Throughput Concurrent Fan-Out Dispatch (Semaphore 30):
@@ -5810,18 +5949,33 @@ class QuantGoldExecutionEngine:
                         _avail_213 = float(live_avail) if ('live_avail' in locals() and live_avail is not None) else None
                     except Exception:
                         _avail_213 = None
-                    try:
-                        _lot_213, _blocked_213 = apply_size_floor(lot_size, _avail_213)
-                    except Exception:
-                        _lot_213, _blocked_213 = lot_size, False
-                    if _blocked_213:
-                        logger.warning("[V21.3 SIZE BLOCK] user %s: balance <= $10.00 (avail $%.2f) — no new entries" % (
-                            cid, float(_avail_213 or 0.0)))
-                        return {"chat_id": cid, "success": False, "reason": "[V21.3 SIZE BLOCK] balance <= $10 — no new entries"}
-                    if _lot_213 != lot_size:
-                        logger.info("[V21.3 SIZE FLOOR] user %s: size %.2f oz -> %.2f oz (floor 0.25 oz)" % (
-                            cid, float(lot_size or 0.0), float(_lot_213 or 0.0)))
-                        lot_size = _lot_213
+                    if v22_plan and V22_ENABLED and _V22:
+                        # V22 risk-based sizing REPLACES the 0.25 oz
+                        # floor for V22 pendings: budget / actual SL
+                        # distance, cap 0.50 oz, [V22 SL TOO FAR] /
+                        # SIZE BLOCK skip. Final word on size here.
+                        _sl_dist22 = abs(float(current_price) - float(sl))
+                        _lot22, _blocked22, _why22 = v22_risk_size(_avail_213, _sl_dist22)
+                        if _blocked22:
+                            logger.warning("%s user %s" % (_why22, cid))
+                            return {"chat_id": cid, "success": False, "reason": _why22}
+                        logger.info("%s user %s (avail %s)" % (
+                            _why22, cid,
+                            ("$%.2f" % _avail_213) if _avail_213 is not None else "unknown"))
+                        lot_size = _lot22
+                    else:
+                        try:
+                            _lot_213, _blocked_213 = apply_size_floor(lot_size, _avail_213)
+                        except Exception:
+                            _lot_213, _blocked_213 = lot_size, False
+                        if _blocked_213:
+                            logger.warning("[V21.3 SIZE BLOCK] user %s: balance <= $10.00 (avail $%.2f) — no new entries" % (
+                                cid, float(_avail_213 or 0.0)))
+                            return {"chat_id": cid, "success": False, "reason": "[V21.3 SIZE BLOCK] balance <= $10 — no new entries"}
+                        if _lot_213 != lot_size:
+                            logger.info("[V21.3 SIZE FLOOR] user %s: size %.2f oz -> %.2f oz (floor 0.25 oz)" % (
+                                cid, float(lot_size or 0.0), float(_lot_213 or 0.0)))
+                            lot_size = _lot_213
                     order_res = await asyncio.to_thread(
                         u_eng.execute_smart_tradfi_order,
                         epic="GOLD",
@@ -5868,7 +6022,19 @@ class QuantGoldExecutionEngine:
                             pass
 
                         tier_spec = get_gold_position_tier_spec(len(open_gold_trades))
-                        tranche_label = tier_spec["label"] if is_pyramid else ("REVERSAL_FLIP" if _u_is_reversal_flip else "POS1_M5_M15_POLE_SCALP")
+                        tranche_label = tier_spec["label"] if is_pyramid else ("REVERSAL_FLIP" if _u_is_reversal_flip else ("V22_STRUCTURE" if v22_plan else "POS1_M5_M15_POLE_SCALP"))
+                        if v22_plan:
+                            # V22 exit registry (RAM): plan by deal id;
+                            # tranche tag V22_STRUCTURE is the restart
+                            # fallback in the exit audit.
+                            try:
+                                if not isinstance(getattr(self, "_v22_plans", None), dict):
+                                    self._v22_plans = {}
+                                _p22 = dict(v22_plan)
+                                _p22.update({"entry": current_price, "direction": action})
+                                self._v22_plans[str(deal_id)] = _p22
+                            except Exception:
+                                pass
                         db.record_capital_auto_trade(
                             chat_id=cid,
                             deal_id=str(deal_id),
@@ -6382,6 +6548,45 @@ class QuantGoldExecutionEngine:
                     str(tr.get("deal_reference", "")).startswith("MANUAL") or
                     str(tr.get("source", "")).upper() == "MANUAL"
                 )
+                # V22 structure trade? RAM registry first, tranche tag
+                # as restart fallback. V22 trades: NO dollar early
+                # cut / rescue / time stop / harvest / 360 flip; only
+                # structural M15 invalidation + broker SL, trailing
+                # after TP1 (see v22_zone.v22_exit_decision).
+                _v22_plan_tr = None
+                if V22_ENABLED and _V22 and not is_manual_trade:
+                    _v22_plan_tr = (getattr(self, "_v22_plans", None) or {}).get(str(deal_id))
+                    if _v22_plan_tr is None and str(tr.get("tranche_id", "") or "").upper().startswith("V22"):
+                        _v22_plan_tr = {"v22": True, "sl": sl, "tp1": tp1,
+                                        "tp2": tp2, "tp3": tp3,
+                                        "invalidation_level": sl}
+                is_v22_trade = _v22_plan_tr is not None
+                if is_v22_trade:
+                    # Structural invalidation: M15 close through the
+                    # zone anchor (never a dollar/pts loss alone).
+                    try:
+                        _m15_close22 = None
+                        _cand22 = (getattr(self, "_v21_candles", None) or {}).get("M15") or []
+                        _closed22 = closed_candles(_cand22) if _cand22 else []
+                        if _closed22:
+                            _m15_close22 = float(_closed22[-1].get("close", 0.0) or 0.0)
+                        if _m15_close22 and v22_structural_invalidation(
+                                dir_side,
+                                _v22_plan_tr.get("invalidation_level"),
+                                _v22_plan_tr.get("sl") or sl, _m15_close22):
+                            logger.warning("[V22 INVALIDATION] %s #%s M15 close $%.2f through zone anchor $%.2f - structural close @ $%.2f (pnl %+.2f pts / $%+.2f)" % (
+                                dir_side, deal_id, _m15_close22,
+                                float(_v22_plan_tr.get("invalidation_level") or sl or 0.0),
+                                curr_p, pnl_pts, upl))
+                            if cid:
+                                _u_eng22 = capital_engine.get_user_capital_engine(int(cid), is_demo=bool(is_demo))
+                                await asyncio.to_thread(_u_eng22.close_position, deal_id=str(deal_id))
+                            if hasattr(db, "update_capital_auto_trade_close"):
+                                db.update_capital_auto_trade_close(str(deal_id), exit_price=curr_p, pnl=upl)
+                            self._clear_active_trade(deal_key, cooldown=45.0, direction=dir_side)
+                            continue
+                    except Exception as _e_v22inv:
+                        logger.debug(f"V22 invalidation check note: {_e_v22inv}")
 
                 # Flash Shock & Micro-Exhaustion Peak Protective Harvest (Invariants 35 & 104):
                 # Never choke trades on micro-oscillations ($0.19 - $0.49 crumbs), BUT never let a $2.50 - $5.00 winner
@@ -6399,7 +6604,7 @@ class QuantGoldExecutionEngine:
                 _v15_shock_min = V15_SHOCK_MIN_PEAK_PTS if V15_ENABLED else 1.65
                 _v15_retain_pts = V15_WIN_FLOOR_PTS if V15_ENABLED else 0.85
                 _v15_retain_usd = V15_WIN_FLOOR_USD if V15_ENABLED else 0.75
-                _v215_harvest_ok = (not (V21_5_ENABLED and _V21_5)
+                _v215_harvest_ok = (not is_v22_trade) and (not (V21_5_ENABLED and _V21_5)
                                     or v21_5_harvest_allowed(current_peak_pts, pnl_pts))
                 is_shock_pts = (
                     _v215_harvest_ok and
@@ -6446,7 +6651,7 @@ class QuantGoldExecutionEngine:
                             logger.debug(f"Exhaustion check note: {e_exh}")
 
                 # [V13.0 EARLY INVALIDATION CUT (-2.20 PTS)]
-                if not is_manual_trade and pnl_pts <= (-5.00 if (V21_5_ENABLED and _V21_5) else -3.80) and cid:
+                if not is_manual_trade and not is_v22_trade and pnl_pts <= (-5.00 if (V21_5_ENABLED and _V21_5) else -3.80) and cid:
                     try:
                         _sig_ec = self.get_cached_gold_signal() or {}
                         _ms_ec = _sig_ec.get("math_summary", {})
@@ -6575,8 +6780,38 @@ class QuantGoldExecutionEngine:
                     # trail must never lock a close below the $1 win floor.
                     # A trail at 1.35 pts locked 56% = +$0.55 wins, which is
                     # exactly the Dec 3-4 CSV pattern (33 wins < $1).
+                    if is_v22_trade:
+                        is_apex_tp = False
+                        # V22 trailing only after TP1 / new structure.
+                        _swing22 = 0.0
+                        try:
+                            _m15st22 = (getattr(self, "_v21_states", None) or {}).get("M15") or {}
+                            _swing22 = float((_m15st22.get("last_swing_low") if dir_side == "BUY" else _m15st22.get("last_swing_high")) or 0.0)
+                        except Exception:
+                            _swing22 = 0.0
+                        _dec22 = v22_exit_decision(
+                            dir_side, entry_p, current_peak_pts, pnl_pts,
+                            float(_v22_plan_tr.get("tp1") or tp1 or 0.0),
+                            float(_v22_plan_tr.get("tp2") or tp2 or 0.0),
+                            new_structure_level=_swing22)
+                        _lock22 = _dec22.get("lock_sl")
+                        if _dec22.get("trail_allowed") and _lock22 and cid:
+                            _better22 = (dir_side == "BUY" and _lock22 > sl and _lock22 < curr_p - max(0.85, spread * 1.5)) or \
+                                        (dir_side == "SELL" and 0 < _lock22 < sl and _lock22 > curr_p + max(0.85, spread * 1.5))
+                            if _better22:
+                                _u22 = capital_engine.get_user_capital_engine(cid, is_demo=is_demo)
+                                _upd22 = await asyncio.to_thread(_u22.update_position_stops, deal_id=deal_id, stop_loss=_lock22)
+                                if _upd22 and _upd22.get("success"):
+                                    logger.info("[V22 %s] %s #%s SL -> $%.2f (peak +%.2f pts, TP1 $%.2f TP2 $%.2f)" % (
+                                        _dec22.get("stage", "TRAIL"), dir_side, deal_id,
+                                        _lock22, current_peak_pts,
+                                        float(_v22_plan_tr.get("tp1") or tp1 or 0.0),
+                                        float(_v22_plan_tr.get("tp2") or tp2 or 0.0)))
+                                    sl = _lock22
+                                    tr["sl"] = _lock22
+                                    self._active_gold_sl = _lock22
                     _v215_trail_start = V21_5_NOISE_BAND_PTS if (V21_5_ENABLED and _V21_5) else (V15_WAVE_TRAIL_START_PTS if V15_ENABLED else 1.35)
-                    if not is_apex_tp and current_peak_pts >= _v215_trail_start and cid:
+                    if not is_v22_trade and not is_apex_tp and current_peak_pts >= _v215_trail_start and cid:
                         if V21_5_ENABLED and _V21_5:
                             _atr15_trail = None
                             try:
@@ -6714,7 +6949,7 @@ class QuantGoldExecutionEngine:
                 )
 
                 is_floating_loss = (pnl_pts <= V21_5_FLIP_MIN_LOSS_PTS) if (V21_5_ENABLED and _V21_5) else (upl <= -1.50 or pnl_pts <= -2.00)
-                if is_floating_loss and not is_manual_trade and not is_already_flipped:
+                if is_floating_loss and not is_manual_trade and not is_v22_trade and not is_already_flipped:
                     try:
                         from quant_gold_security import get_quant_gold_security_citadel
                         mtf_snap = self.mtf_engine.analyze_all_19_timeframes(current_price=curr_p)
@@ -6765,7 +7000,7 @@ class QuantGoldExecutionEngine:
                 # $20 SL for hours (Dec 4). Manual trades are cut only, never
                 # flipped; harvests stay manual-exempt. Both paths log with
                 # [V15] and alert the Super Admin ONLY (VIPs profit-only).
-                if V15_ENABLED and cid:
+                if V15_ENABLED and cid and not is_v22_trade:
                     try:
                         _reg = self._v15_regime_profile()
                         _pstate = self._v15_partial_state.setdefault(str(deal_id), {"p1": False, "p2": False})
@@ -6885,7 +7120,7 @@ class QuantGoldExecutionEngine:
                 # Check Position 1: M1 - M5 Scalp Fast Harvester (+20 pips / $2.00 move)
                 tranche_lbl = str(tr.get("tranche_id", "") or "")
                 tier_pips_target = int(get_gold_position_tier_spec(0).get("pips_target", 20))
-                is_pos1 = (tranche_lbl == "POS1_M5_M15_POLE_SCALP" or (idx == 0 and "POS" not in tranche_lbl and scale_tier == 0))
+                is_pos1 = (not is_v22_trade) and (tranche_lbl == "POS1_M5_M15_POLE_SCALP" or (idx == 0 and "POS" not in tranche_lbl and scale_tier == 0))
                 if is_pos1 and (pnl_pts >= 4.50 and upl >= 1.25) and not is_manual_trade and scale_tier == 0:
                     user_open_trades = [
                         t for t in active_trades 
@@ -7001,7 +7236,7 @@ class QuantGoldExecutionEngine:
                         raw_be_tp1 = entry_p - be_buffer_tp1
                         be_level = max(raw_be_tp1, curr_p + max(1.00, spread * 1.5))
 
-                    if abs(sl - be_level) > 0.30:
+                    if abs(sl - be_level) > 0.30 and (not is_v22_trade or (dir_side == "BUY" and be_level > sl) or (dir_side == "SELL" and be_level < sl)):
                         logger.info(f"🛡️ [GUARANTEED CASH FLOOR] TP1 Hit! Ratcheting SL to {be_level:.2f} for Gold trade {deal_id}")
                         try:
                             if cid:
@@ -7039,6 +7274,13 @@ class QuantGoldExecutionEngine:
 
                     # Ratchet SL to Guaranteed Cash Profit Floor (+73 pips)
                     cash_floor = (entry_p + 7.30) if dir_side == "BUY" else (entry_p - 7.30)
+                    if is_v22_trade:
+                        # V22 TP2 lock is the TP1 area, never backward.
+                        _tp1_22 = float(_v22_plan_tr.get("tp1") or tp1 or 0.0)
+                        if _tp1_22 > 0:
+                            cash_floor = max(cash_floor, _tp1_22) if dir_side == "BUY" else min(cash_floor, _tp1_22)
+                        if (dir_side == "BUY" and cash_floor <= sl) or (dir_side == "SELL" and cash_floor >= sl):
+                            cash_floor = sl
                     try:
                         if cid:
                             u_eng = capital_engine.get_user_capital_engine(cid, is_demo=is_demo)
